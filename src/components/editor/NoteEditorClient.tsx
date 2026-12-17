@@ -607,7 +607,6 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
                 onTwoFingerTap={handleUndo}
                 onThreeFingerTap={handleRedo}
                 applePencilOnly={applePencilOnly}
-                onPenDetected={() => setApplePencilOnly(true)}
               />
             </div>
           ))}

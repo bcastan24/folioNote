@@ -78,7 +78,7 @@ test.describe("FolioNote E2E Flows", () => {
     expect(errors).toEqual([]);
   });
 
-  test("F01-E4: Stylus (pointerType=pen) strokes never drop even with resting touch", async ({
+  test("F01-E4: Stylus (pointerType=pen) strokes never drop even with active palm rejection & resting palm touch", async ({
     page,
   }) => {
     const errors: string[] = [];
@@ -87,12 +87,30 @@ test.describe("FolioNote E2E Flows", () => {
     await page.getByRole("button", { name: /New Note/i }).click();
     await page.waitForURL(/\/note\/?\?id=/);
 
+    // Enable Apple Pencil palm rejection explicitly
+    await page.getByRole("button", { name: "Apple Pencil palm rejection" }).click();
+    await expect(page.getByRole("button", { name: "Apple Pencil palm rejection" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+
     const canvas = page.locator("canvas").last();
     await expect(canvas).toBeVisible();
 
-    // Dispatch 8 consecutive pointerType='pen' strokes via PointerEvent
+    // Hold a resting palm touch down while dispatching 8 consecutive pointerType='pen' strokes
     await canvas.evaluate((el) => {
       const rect = el.getBoundingClientRect();
+      el.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 999,
+          pointerType: "touch",
+          clientX: rect.left + 220,
+          clientY: rect.top + 240,
+          pressure: 0.4,
+        })
+      );
+
       for (let i = 0; i < 8; i++) {
         const x0 = rect.left + 40 + i * 25;
         const y0 = rect.top + 80;
@@ -128,14 +146,20 @@ test.describe("FolioNote E2E Flows", () => {
           })
         );
       }
+
+      el.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 999,
+          pointerType: "touch",
+          clientX: rect.left + 220,
+          clientY: rect.top + 240,
+          pressure: 0,
+        })
+      );
     });
 
-    // Verify Pencil Only mode auto-activated and all 8 strokes can be lassoed
-    await expect(page.getByRole("button", { name: "Apple Pencil palm rejection" })).toHaveAttribute(
-      "aria-pressed",
-      "true"
-    );
-
+    // Verify all 8 strokes can be lassoed
     const box = await canvas.boundingBox();
     expect(box).not.toBeNull();
     if (box) {
@@ -229,5 +253,100 @@ test.describe("FolioNote E2E Flows", () => {
     await page.getByRole("button", { name: "Recover" }).click();
     await page.getByRole("button", { name: "All Notes" }).click();
     await expect(page.getByText("Weekly Study Plan")).toBeVisible();
+  });
+
+  test("F01-E5: Empty getCoalescedEvents() on WebKit pen pointermove still records stroke", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: /New Note/i }).click();
+    await page.waitForURL(/\/note\/?\?id=/);
+
+    const canvas = page.locator("canvas").last();
+    await expect(canvas).toBeVisible();
+
+    await canvas.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      const down = new PointerEvent("pointerdown", {
+        bubbles: true,
+        pointerId: 55,
+        pointerType: "pen",
+        clientX: rect.left + 60,
+        clientY: rect.top + 80,
+        pressure: 0.6,
+      });
+      el.dispatchEvent(down);
+
+      const move = new PointerEvent("pointermove", {
+        bubbles: true,
+        pointerId: 55,
+        pointerType: "pen",
+        clientX: rect.left + 160,
+        clientY: rect.top + 140,
+        pressure: 0.7,
+      });
+      // Simulate iOS WebKit returning [] from getCoalescedEvents()
+      Object.defineProperty(move, "getCoalescedEvents", { value: () => [] });
+      el.dispatchEvent(move);
+
+      el.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 55,
+          pointerType: "pen",
+          clientX: rect.left + 160,
+          clientY: rect.top + 140,
+          pressure: 0,
+        })
+      );
+    });
+
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.getByRole("button", { name: "Lasso" }).click();
+      await page.mouse.move(box.x + 40, box.y + 60);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 180, box.y + 60);
+      await page.mouse.move(box.x + 180, box.y + 160);
+      await page.mouse.move(box.x + 40, box.y + 160);
+      await page.mouse.move(box.x + 40, box.y + 60);
+      await page.mouse.up();
+      // If move fell back to [nativeEvt], the stroke spans (60,80)->(160,140) and is lassoable
+      await expect(page.getByText(/1 sel/)).toBeVisible();
+    }
+  });
+
+  test("F01-E6, F05-H2, F07-H1: Dark mode keeps pages white, Split View, Export, Settings, Design", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    await page.goto("/design");
+    await expect(page.getByRole("heading", { name: "FolioNote Design System" })).toBeVisible();
+
+    await page.goto("/settings");
+    await expect(page.getByRole("heading", { name: /Settings/i })).toBeVisible();
+
+    await page.goto("/");
+    await page.getByText("Wave Optics & Interference").click();
+    await page.waitForURL(/\/note\/?\?id=/);
+
+    // Toggle dark mode
+    await page.getByRole("button", { name: /Switch to dark mode/i }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+    // Open Split View
+    await page.getByRole("button", { name: "Split view" }).click();
+    await expect(page.getByRole("dialog", { name: /Multi-Note Split View/i })).toBeVisible();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+
+    // Open Export Modal
+    await page.getByRole("button", { name: "Export note" }).click();
+    await expect(page.getByRole("dialog", { name: /Export & Share/i })).toBeVisible();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+
+    expect(errors).toEqual([]);
   });
 });

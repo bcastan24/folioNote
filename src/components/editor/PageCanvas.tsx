@@ -488,6 +488,17 @@ export function PageCanvas({
       // Some iOS WebKit stylus/synthetic events throw NotFoundError on setPointerCapture
     }
     drawingRef.current = true;
+    const capturedPointerId = e.pointerId;
+    const onWinUp = (we: PointerEvent) => {
+      if (we.pointerId !== capturedPointerId) return;
+      window.removeEventListener("pointerup", onWinUp);
+      window.removeEventListener("pointercancel", onWinUp);
+      if (drawingRef.current && activePointerIdRef.current === capturedPointerId) {
+        handlePointerUp({ pointerId: capturedPointerId, pointerType: we.pointerType } as React.PointerEvent<HTMLCanvasElement>);
+      }
+    };
+    window.addEventListener("pointerup", onWinUp);
+    window.addEventListener("pointercancel", onWinUp);
 
     if (activeTool === "lasso") {
       const selBox = getSelectionBbox();
@@ -578,10 +589,12 @@ export function PageCanvas({
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
 
     const nativeEvt = e.nativeEvent;
-    const coalesced =
+    const rawCoalesced =
       typeof nativeEvt.getCoalescedEvents === "function"
         ? nativeEvt.getCoalescedEvents()
-        : [nativeEvt];
+        : null;
+    const coalesced =
+      rawCoalesced && rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
 
     const rect = e.currentTarget.getBoundingClientRect();
     const scaleX = page.width / rect.width;

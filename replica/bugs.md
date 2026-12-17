@@ -15,6 +15,13 @@
 - **Actual**: Without `trailingSlash: true`, Next.js emits `out/note.html` instead of `out/note/index.html`.
 - **Fix**: Added `trailingSlash: true` in `next.config.mjs`, rebuilt `out/`, and verified all 5 Playwright tests pass.
 
+### BUG-05: WebKit `getCoalescedEvents()` empty array & missed `pointerup` / auto-palm-lock
+- **Severity**: S1
+- **Steps**: Draw with stylus on iPadOS `WKWebView` where `getCoalescedEvents()` returns `[]` or `setPointerCapture` fails, or use a stylus that alternates `pen`/`touch` events.
+- **Expected**: All strokes render and persist without dropping.
+- **Actual**: Empty `getCoalescedEvents()` dropped `pointermove` points; silent auto-enable of `applePencilOnly` could block mixed `touch` stylus events; missed `pointerup` could leave `drawingRef` active until the next stroke overwrote it.
+- **Fix**: Added `[nativeEvt]` fallback when `getCoalescedEvents()` returns `[]`, added `window` `pointerup`/`pointercancel` fallback listener per stroke, and made `Pencil Only` a manual toggle instead of auto-locking on first `pen` event. Verified with `F01-E4` and `F01-E5` in `e2e/flows.spec.ts`.
+
 ### BUG-04: Stylus (`pointerType === "pen"`) drops every other stroke on iPadOS
 - **Severity**: S1
 - **Steps**: Write consecutive strokes using Apple Pencil / stylus on iPadOS (even slowly).

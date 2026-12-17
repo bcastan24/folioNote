@@ -6,6 +6,10 @@ Generated from `replica/recon.md` flows (`F01`–`F07`).
 - **F01-H1** (Happy): Click `New Note` on Library (`/`), draw a stroke on the canvas, reload page, verify stroke & note persist in IndexedDB.
 - **F01-E1** (Edge): Create folder with empty name or duplicate sibling name -> inline error shown, not saved.
 - **F01-E2** (Edge): Mobile viewport (`390x844`) -> sidebar collapses to drawer, canvas & toolbox fit without horizontal overflow.
+- **F01-E3** (Edge): Fast consecutive strokes (12+) -> all strokes captured and persisted without dropping.
+- **F01-E4** (Edge): Stylus (`pointerType: "pen"`) consecutive strokes -> all strokes captured, Palm Rejection auto-activates.
+- **F01-E5** (Edge): WebKit `getCoalescedEvents()` returning `[]` on `pen` `pointermove` -> falls back to `[nativeEvt]` so stroke points are not lost.
+- **F01-E6** (Edge): Dark Mode toggle -> surrounding UI darkens (`data-theme="dark"`), note page background remains white/paper color.
 - **F01-N1** (Negative): Open `/note?id=nonexistent` -> shows "Note not found" state with Back to Library CTA.
 
 ## F02: Record audio and replay synced to ink
