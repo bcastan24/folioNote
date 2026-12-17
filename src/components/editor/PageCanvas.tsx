@@ -408,8 +408,12 @@ export function PageCanvas({
     if (drawingRef.current && activePointerTypeRef.current === "pen" && e.pointerType !== "pen") {
       return;
     }
-    if (suppressStrokeRef.current) {
+    // Stylus (pen) strokes must NEVER be blocked by multi-touch palm suppression
+    if (suppressStrokeRef.current && e.pointerType !== "pen") {
       return;
+    }
+    if (e.pointerType === "pen") {
+      suppressStrokeRef.current = false;
     }
     activePointerIdRef.current = e.pointerId;
     activePointerTypeRef.current = e.pointerType;
@@ -478,7 +482,11 @@ export function PageCanvas({
       return;
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Some iOS WebKit stylus/synthetic events throw NotFoundError on setPointerCapture
+    }
     drawingRef.current = true;
 
     if (activeTool === "lasso") {
@@ -566,7 +574,7 @@ export function PageCanvas({
   };
 
   const handlePointerMove = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (suppressStrokeRef.current) return;
+    if (suppressStrokeRef.current && e.pointerType !== "pen") return;
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
 
     const nativeEvt = e.nativeEvent;
@@ -631,7 +639,7 @@ export function PageCanvas({
     if (activePointerIdRef.current !== e.pointerId) return;
     activePointerIdRef.current = null;
     activePointerTypeRef.current = null;
-    if (suppressStrokeRef.current) {
+    if (suppressStrokeRef.current && e.pointerType !== "pen") {
       drawingRef.current = false;
       currentPointsRef.current = [];
       lassoPolyRef.current = [];
@@ -796,17 +804,21 @@ export function PageCanvas({
   return (
     <div
       onTouchStart={(e) => {
-        activeTouchCountRef.current = e.touches.length;
-        if (e.touches.length >= 2 && activePointerTypeRef.current !== "pen") {
+        // Count only direct finger/palm touches (exclude Apple Pencil / stylus touches)
+        const directTouches = Array.from(e.touches).filter(
+          (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+        );
+        activeTouchCountRef.current = directTouches.length;
+        if (directTouches.length >= 2 && activePointerTypeRef.current !== "pen") {
           suppressStrokeRef.current = true;
           drawingRef.current = false;
           currentPointsRef.current = [];
           lassoPolyRef.current = [];
           redrawActiveLayer();
-          const t = e.touches[0];
+          const t = directTouches[0];
           const prev = touchGestureRef.current;
           touchGestureRef.current = {
-            maxTouches: Math.max(prev?.maxTouches ?? 0, e.touches.length),
+            maxTouches: Math.max(prev?.maxTouches ?? 0, directTouches.length),
             startTime: prev?.startTime ?? performance.now(),
             moved: prev?.moved ?? false,
             startX: prev?.startX ?? t.clientX,
@@ -823,13 +835,16 @@ export function PageCanvas({
         }
       }}
       onTouchEnd={(e) => {
-        activeTouchCountRef.current = e.touches.length;
-        if (e.touches.length === 0) {
+        const directTouches = Array.from(e.touches).filter(
+          (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+        );
+        activeTouchCountRef.current = directTouches.length;
+        if (directTouches.length === 0) {
           suppressStrokeRef.current = false;
         }
         const g = touchGestureRef.current;
         if (!g) return;
-        if (e.touches.length === 0) {
+        if (directTouches.length === 0) {
           touchGestureRef.current = null;
           const elapsed = performance.now() - g.startTime;
           if (!g.moved && elapsed < 350) {
@@ -879,6 +894,14 @@ export function PageCanvas({
         ref={activeCanvasRef}
         width={page.width}
         height={page.height}
+        onTouchStart={(e) => {
+          const hasStylus = Array.from(e.touches).some(
+            (t) => (t as Touch & { touchType?: string }).touchType === "stylus"
+          );
+          if (hasStylus) {
+            e.preventDefault();
+          }
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

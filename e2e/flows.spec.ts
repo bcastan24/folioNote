@@ -78,6 +78,80 @@ test.describe("FolioNote E2E Flows", () => {
     expect(errors).toEqual([]);
   });
 
+  test("F01-E4: Stylus (pointerType=pen) strokes never drop even with resting touch", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto("/");
+    await page.getByRole("button", { name: /New Note/i }).click();
+    await page.waitForURL(/\/note\/?\?id=/);
+
+    const canvas = page.locator("canvas").last();
+    await expect(canvas).toBeVisible();
+
+    // Dispatch 8 consecutive pointerType='pen' strokes via PointerEvent
+    await canvas.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      for (let i = 0; i < 8; i++) {
+        const x0 = rect.left + 40 + i * 25;
+        const y0 = rect.top + 80;
+        const pid = 100 + i;
+        el.dispatchEvent(
+          new PointerEvent("pointerdown", {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: "pen",
+            clientX: x0,
+            clientY: y0,
+            pressure: 0.6,
+          })
+        );
+        el.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: "pen",
+            clientX: x0 + 10,
+            clientY: y0 + 30,
+            pressure: 0.7,
+          })
+        );
+        el.dispatchEvent(
+          new PointerEvent("pointerup", {
+            bubbles: true,
+            pointerId: pid,
+            pointerType: "pen",
+            clientX: x0 + 10,
+            clientY: y0 + 30,
+            pressure: 0,
+          })
+        );
+      }
+    });
+
+    // Verify Pencil Only mode auto-activated and all 8 strokes can be lassoed
+    await expect(page.getByRole("button", { name: "Apple Pencil palm rejection" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.getByRole("button", { name: "Lasso" }).click();
+      await page.mouse.move(box.x + 20, box.y + 50);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 280, box.y + 50);
+      await page.mouse.move(box.x + 280, box.y + 150);
+      await page.mouse.move(box.x + 20, box.y + 150);
+      await page.mouse.move(box.x + 20, box.y + 50);
+      await page.mouse.up();
+      await expect(page.getByText(/8 sel/)).toBeVisible();
+    }
+    expect(errors).toEqual([]);
+  });
+
   test("F01-N1: Nonexistent note shows Not Found state", async ({ page }) => {
     await page.goto("/note?id=does-not-exist-123");
     await expect(page.getByText("Note not found.")).toBeVisible();

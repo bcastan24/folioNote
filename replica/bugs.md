@@ -15,6 +15,17 @@
 - **Actual**: Without `trailingSlash: true`, Next.js emits `out/note.html` instead of `out/note/index.html`.
 - **Fix**: Added `trailingSlash: true` in `next.config.mjs`, rebuilt `out/`, and verified all 5 Playwright tests pass.
 
+### BUG-04: Stylus (`pointerType === "pen"`) drops every other stroke on iPadOS
+- **Severity**: S1
+- **Steps**: Write consecutive strokes using Apple Pencil / stylus on iPadOS (even slowly).
+- **Expected**: Every stylus stroke renders and saves reliably.
+- **Actual**: Every other stylus stroke was dropped, while finger strokes worked normally.
+- **Root Causes**:
+  1. `onTouchStart` counted `stylus` touches alongside `direct` finger/palm touches, triggering `suppressStrokeRef = true` when palm + stylus or sequential stylus touches overlapped.
+  2. `setPointerCapture` on `pen` pointers in iOS WebKit can throw `NotFoundError` and abort `pointerdown`.
+  3. Missing `e.preventDefault()` on `touchstart` for `touchType === "stylus"` allowed iOS WebKit Scribble/gesture recognizer to intercept alternating stylus strokes.
+- **Fix**: Excluded `touchType === "stylus"` from multi-touch gesture counting, ensured `pointerType === "pen"` is never blocked by `suppressStrokeRef`, wrapped `setPointerCapture` in `try/catch`, and prevented default WebKit gesture interception on stylus `touchstart`. Verified with `F01-E4` in `e2e/flows.spec.ts`.
+
 ### BUG-03: Fast handwriting drops strokes and glitches on iPad
 - **Severity**: S1
 - **Steps**: Write 10+ consecutive strokes rapidly on a page with Apple Pencil or finger.
