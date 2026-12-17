@@ -39,6 +39,45 @@ test.describe("FolioNote E2E Flows", () => {
     expect(errors).toEqual([]);
   });
 
+  test("F01-E3: Fast consecutive handwriting strokes never drop or glitch", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto("/");
+    await page.getByRole("button", { name: /New Note/i }).click();
+    await page.waitForURL(/\/note\/?\?id=/);
+
+    const canvas = page.locator("canvas").last();
+    await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+
+    if (box) {
+      // Rapidly draw 12 consecutive strokes (simulating fast handwriting)
+      for (let i = 0; i < 12; i++) {
+        const sx = box.x + 40 + (i % 4) * 50;
+        const sy = box.y + 60 + Math.floor(i / 4) * 40;
+        await page.mouse.move(sx, sy);
+        await page.mouse.down();
+        await page.mouse.move(sx + 25, sy + 15);
+        await page.mouse.move(sx + 40, sy - 5);
+        await page.mouse.up();
+      }
+
+      // Lasso around all 12 strokes and verify all 12 were captured
+      await page.getByRole("button", { name: "Lasso" }).click();
+      await page.mouse.move(box.x + 20, box.y + 30);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 280, box.y + 30);
+      await page.mouse.move(box.x + 280, box.y + 200);
+      await page.mouse.move(box.x + 20, box.y + 200);
+      await page.mouse.move(box.x + 20, box.y + 30);
+      await page.mouse.up();
+
+      await expect(page.getByText(/12 sel/)).toBeVisible();
+    }
+    expect(errors).toEqual([]);
+  });
+
   test("F01-N1: Nonexistent note shows Not Found state", async ({ page }) => {
     await page.goto("/note?id=does-not-exist-123");
     await expect(page.getByText("Note not found.")).toBeVisible();

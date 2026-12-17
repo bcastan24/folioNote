@@ -51,6 +51,8 @@ export interface PageCanvasProps {
   onSelectStrokes: (ids: Set<string>, pageId: string) => void;
   onJumpAudio: (recordingId: string, timestampMs: number) => void;
   onDataChange: () => void;
+  onStrokeAdded?: (stroke: Stroke) => void;
+  onStrokeRemoved?: (strokeId: string) => void;
   onRegisterUndo: (entry: { undo: () => Promise<void>; redo: () => Promise<void> }) => void;
   onTwoFingerTap?: () => void;
   onThreeFingerTap?: () => void;
@@ -77,6 +79,8 @@ export function PageCanvas({
   onSelectStrokes,
   onJumpAudio,
   onDataChange,
+  onStrokeAdded,
+  onStrokeRemoved,
   onRegisterUndo,
   onTwoFingerTap,
   onThreeFingerTap,
@@ -85,9 +89,13 @@ export function PageCanvas({
 }: PageCanvasProps) {
   const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const ribbonCacheRef = useRef<Map<string, { key: string; ribbon: Float32Array }>>(new Map());
 
   const drawingRef = useRef(false);
-  const activePointersRef = useRef<Set<number>>(new Set());
+  const activePointerIdRef = useRef<number | null>(null);
+  const activePointerTypeRef = useRef<string | null>(null);
+  const activeTouchCountRef = useRef<number>(0);
   const suppressStrokeRef = useRef(false);
   const touchGestureRef = useRef<{
     maxTouches: number;
@@ -151,23 +159,17 @@ export function PageCanvas({
     };
   }, [page.pdfAssetKey, page.pdfPageNumber, page.width]);
 
-  const drawRibbon = (
+  const drawRibbonArray = (
     ctx: CanvasRenderingContext2D,
-    points: RawStrokePoint[],
+    ribbon: Float32Array,
+    firstPoint: RawStrokePoint | undefined,
     width: number,
     color: string,
-    toolType: Stroke["toolType"],
     alpha: number
   ) => {
-    if (points.length === 0) return;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.fillStyle = color;
-    const ribbon = smoothStrokeRibbon(
-      points,
-      width,
-      toolType === "calligraphy" ? "calligraphy" : "round"
-    );
     const pairCount = ribbon.length / 4;
     if (pairCount >= 2) {
       ctx.beginPath();
@@ -180,15 +182,32 @@ export function PageCanvas({
       }
       ctx.closePath();
       ctx.fill();
-    } else {
+    } else if (firstPoint) {
       ctx.beginPath();
-      ctx.arc(points[0].x, points[0].y, width / 2, 0, Math.PI * 2);
+      ctx.arc(firstPoint.x, firstPoint.y, width / 2, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
   };
 
-  const redrawInk = () => {
+  const drawRibbon = (
+    ctx: CanvasRenderingContext2D,
+    points: RawStrokePoint[],
+    width: number,
+    color: string,
+    toolType: Stroke["toolType"],
+    alpha: number
+  ) => {
+    if (points.length === 0) return;
+    const ribbon = smoothStrokeRibbon(
+      points,
+      width,
+      toolType === "calligraphy" ? "calligraphy" : "round"
+    );
+    drawRibbonArray(ctx, ribbon, points[0], width, color, alpha);
+  };
+
+  const redrawSavedInk = () => {
     const canvas = inkCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -196,65 +215,110 @@ export function PageCanvas({
 
     ctx.clearRect(0, 0, page.width, page.height);
 
-    // Draw saved strokes
+    const isTransformingSelection =
+      draggingSelectionRef.current || resizingSelectionRef.current !== null;
+
+    for (const s of strokes) {
+      const isSelected = selectedStrokeIds.has(s.id);
+      if (isSelected && isTransformingSelection) continue;
+
+      let alpha = s.toolType === "highlighter" ? 0.35 : 1;
+      if (playbackMs !== null && s.audioTimestampMs !== null) {
+        alpha = s.audioTimestampMs <= playbackMs ? alpha : alpha * 0.22;
+      }
+
+      const cacheKey = `${s.updatedAt}:${s.width}:${s.toolType}`;
+      let cached = ribbonCacheRef.current.get(s.id);
+      if (!cached || cached.key !== cacheKey) {
+        const ribbon = smoothStrokeRibbon(
+          s.points,
+          s.width,
+          s.toolType === "calligraphy" ? "calligraphy" : "round"
+        );
+        cached = { key: cacheKey, ribbon };
+        ribbonCacheRef.current.set(s.id, cached);
+      }
+      drawRibbonArray(ctx, cached.ribbon, s.points[0], s.width, s.colorHex, alpha);
+    }
+
+    if (!isTransformingSelection) {
+      const selBox = getSelectionBbox();
+      if (selBox) {
+        const [x, y, bx1, by1] = selBox;
+        const w = bx1 - x;
+        const h = by1 - y;
+        ctx.save();
+        ctx.fillStyle = "rgba(59, 91, 219, 0.06)";
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = "#3b5bdb";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(x, y, w, h);
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#ffffff";
+        for (const [cx, cy] of [
+          [x, y],
+          [x + w, y],
+          [x, y + h],
+          [x + w, y + h],
+        ]) {
+          ctx.fillRect(cx - 3.5, cy - 3.5, 7, 7);
+          ctx.strokeRect(cx - 3.5, cy - 3.5, 7, 7);
+        }
+        ctx.restore();
+      }
+    }
+  };
+
+  const redrawActiveLayer = () => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.clearRect(0, 0, page.width, page.height);
+
     const { dx: dragDx, dy: dragDy } = draggingSelectionRef.current
       ? dragDeltaRef.current
       : { dx: 0, dy: 0 };
     const resize = resizingSelectionRef.current;
 
-    const transformPoint = (p: RawStrokePoint): RawStrokePoint => {
-      if (resize) {
-        return {
-          ...p,
-          x: resize.anchorX + (p.x - resize.anchorX) * resize.scaleX,
-          y: resize.anchorY + (p.y - resize.anchorY) * resize.scaleY,
-        };
-      }
-      if (dragDx !== 0 || dragDy !== 0) {
+    if (resize || dragDx !== 0 || dragDy !== 0) {
+      const transformPoint = (p: RawStrokePoint): RawStrokePoint => {
+        if (resize) {
+          return {
+            ...p,
+            x: resize.anchorX + (p.x - resize.anchorX) * resize.scaleX,
+            y: resize.anchorY + (p.y - resize.anchorY) * resize.scaleY,
+          };
+        }
         return { ...p, x: p.x + dragDx, y: p.y + dragDy };
-      }
-      return p;
-    };
+      };
 
-    for (const s of strokes) {
-      let alpha = s.toolType === "highlighter" ? 0.35 : 1;
-      if (playbackMs !== null && s.audioTimestampMs !== null) {
-        alpha = s.audioTimestampMs <= playbackMs ? alpha : alpha * 0.22;
+      for (const s of strokes) {
+        if (!selectedStrokeIds.has(s.id)) continue;
+        const alpha = s.toolType === "highlighter" ? 0.35 : 1;
+        drawRibbon(ctx, s.points.map(transformPoint), s.width, s.colorHex, s.toolType, alpha);
       }
-      const isSelected = selectedStrokeIds.has(s.id);
-      const pts = isSelected ? s.points.map(transformPoint) : s.points;
-      drawRibbon(ctx, pts, s.width, s.colorHex, s.toolType, alpha);
-    }
 
-    // Draw unified lasso selection bounding box
-    const selBox = getSelectionBbox();
-    if (selBox) {
-      const [bx0, by0, bx1, by1] = selBox;
-      const p0 = transformPoint({ x: bx0, y: by0, pressure: 0.5, tiltX: 0 });
-      const p1 = transformPoint({ x: bx1, y: by1, pressure: 0.5, tiltX: 0 });
-      const x = Math.min(p0.x, p1.x);
-      const y = Math.min(p0.y, p1.y);
-      const w = Math.abs(p1.x - p0.x);
-      const h = Math.abs(p1.y - p0.y);
-      ctx.save();
-      ctx.fillStyle = "rgba(59, 91, 219, 0.06)";
-      ctx.fillRect(x, y, w, h);
-      ctx.strokeStyle = "#3b5bdb";
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([5, 4]);
-      ctx.strokeRect(x, y, w, h);
-      ctx.setLineDash([]);
-      ctx.fillStyle = "#ffffff";
-      for (const [cx, cy] of [
-        [x, y],
-        [x + w, y],
-        [x, y + h],
-        [x + w, y + h],
-      ]) {
-        ctx.fillRect(cx - 3.5, cy - 3.5, 7, 7);
-        ctx.strokeRect(cx - 3.5, cy - 3.5, 7, 7);
+      const selBox = getSelectionBbox();
+      if (selBox) {
+        const [bx0, by0, bx1, by1] = selBox;
+        const p0 = transformPoint({ x: bx0, y: by0, pressure: 0.5, tiltX: 0 });
+        const p1 = transformPoint({ x: bx1, y: by1, pressure: 0.5, tiltX: 0 });
+        const x = Math.min(p0.x, p1.x);
+        const y = Math.min(p0.y, p1.y);
+        const w = Math.abs(p1.x - p0.x);
+        const h = Math.abs(p1.y - p0.y);
+        ctx.save();
+        ctx.fillStyle = "rgba(59, 91, 219, 0.06)";
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = "#3b5bdb";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(x, y, w, h);
+        ctx.restore();
       }
-      ctx.restore();
     }
 
     // Draw active in-progress stroke
@@ -309,8 +373,14 @@ export function PageCanvas({
     }
   };
 
+  const redrawInk = () => {
+    redrawSavedInk();
+    redrawActiveLayer();
+  };
+
   useEffect(() => {
-    redrawInk();
+    redrawSavedInk();
+    redrawActiveLayer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [strokes, playbackMs, selectedStrokeIds, page.width, page.height]);
 
@@ -327,22 +397,22 @@ export function PageCanvas({
   };
 
   const handlePointerDown = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    activePointersRef.current.add(e.pointerId);
     if (e.pointerType === "pen" && !applePencilOnly) {
       onPenDetected?.();
     }
     if (applePencilOnly && e.pointerType === "touch" && activeTool !== "hand") {
-      // Palm rejection: ignore single-finger/palm touch when Apple Pencil mode is active
+      // Palm rejection: ignore palm/finger touch when Apple Pencil mode is active
       return;
     }
-    if (activePointersRef.current.size >= 2 || suppressStrokeRef.current) {
-      suppressStrokeRef.current = true;
-      drawingRef.current = false;
-      currentPointsRef.current = [];
-      lassoPolyRef.current = [];
-      redrawInk();
+    // Never let a stray touch interrupt an active Apple Pencil stroke
+    if (drawingRef.current && activePointerTypeRef.current === "pen" && e.pointerType !== "pen") {
       return;
     }
+    if (suppressStrokeRef.current) {
+      return;
+    }
+    activePointerIdRef.current = e.pointerId;
+    activePointerTypeRef.current = e.pointerType;
     const pt = toCanvasCoords(e);
 
     if (activeTool === "hand") {
@@ -496,12 +566,8 @@ export function PageCanvas({
   };
 
   const handlePointerMove = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (suppressStrokeRef.current || activePointersRef.current.size >= 2) {
-      drawingRef.current = false;
-      currentPointsRef.current = [];
-      return;
-    }
-    if (!drawingRef.current) return;
+    if (suppressStrokeRef.current) return;
+    if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
 
     const nativeEvt = e.nativeEvent;
     const coalesced =
@@ -539,14 +605,14 @@ export function PageCanvas({
         return;
       }
       lassoPolyRef.current.push({ x: pt.x, y: pt.y });
-      redrawInk();
+      redrawActiveLayer();
       return;
     }
 
     if (activeTool === "laser") {
       const pt = toCanvasCoords(e);
       laserPointsRef.current.push({ x: pt.x, y: pt.y, t: performance.now() });
-      redrawInk();
+      redrawActiveLayer();
       return;
     }
 
@@ -558,19 +624,21 @@ export function PageCanvas({
         tiltX: ce.tiltX || 0,
       });
     }
-    redrawInk();
+    redrawActiveLayer();
   };
 
   const handlePointerUp = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    activePointersRef.current.delete(e.pointerId);
+    if (activePointerIdRef.current !== e.pointerId) return;
+    activePointerIdRef.current = null;
+    activePointerTypeRef.current = null;
     if (suppressStrokeRef.current) {
       drawingRef.current = false;
       currentPointsRef.current = [];
       lassoPolyRef.current = [];
-      if (activePointersRef.current.size === 0) {
+      if (activeTouchCountRef.current === 0) {
         suppressStrokeRef.current = false;
       }
-      redrawInk();
+      redrawActiveLayer();
       return;
     }
     if (!drawingRef.current) return;
@@ -668,18 +736,34 @@ export function PageCanvas({
         createdAt: now,
         updatedAt: now,
       };
-      await saveStroke(stroke);
+      if (onStrokeAdded) {
+        onStrokeAdded(stroke);
+        saveStroke(stroke).catch(() => {});
+      } else {
+        await saveStroke(stroke);
+        onDataChange();
+      }
       onRegisterUndo({
         undo: async () => {
-          await deleteStroke(stroke.id);
-          onDataChange();
+          if (onStrokeRemoved) {
+            onStrokeRemoved(stroke.id);
+            deleteStroke(stroke.id).catch(() => {});
+          } else {
+            await deleteStroke(stroke.id);
+            onDataChange();
+          }
         },
         redo: async () => {
-          await saveStroke(stroke);
-          onDataChange();
+          if (onStrokeAdded) {
+            onStrokeAdded(stroke);
+            saveStroke(stroke).catch(() => {});
+          } else {
+            await saveStroke(stroke);
+            onDataChange();
+          }
         },
       });
-      onDataChange();
+      redrawActiveLayer();
     }
   };
 
@@ -712,12 +796,13 @@ export function PageCanvas({
   return (
     <div
       onTouchStart={(e) => {
-        if (e.touches.length >= 2) {
+        activeTouchCountRef.current = e.touches.length;
+        if (e.touches.length >= 2 && activePointerTypeRef.current !== "pen") {
           suppressStrokeRef.current = true;
           drawingRef.current = false;
           currentPointsRef.current = [];
           lassoPolyRef.current = [];
-          redrawInk();
+          redrawActiveLayer();
           const t = e.touches[0];
           const prev = touchGestureRef.current;
           touchGestureRef.current = {
@@ -738,6 +823,10 @@ export function PageCanvas({
         }
       }}
       onTouchEnd={(e) => {
+        activeTouchCountRef.current = e.touches.length;
+        if (e.touches.length === 0) {
+          suppressStrokeRef.current = false;
+        }
         const g = touchGestureRef.current;
         if (!g) return;
         if (e.touches.length === 0) {
@@ -777,9 +866,17 @@ export function PageCanvas({
         />
       )}
 
-      {/* Ink & Laser Layer */}
+      {/* Saved Ink Layer */}
       <canvas
         ref={inkCanvasRef}
+        width={page.width}
+        height={page.height}
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
+
+      {/* Active Stroke / Lasso / Laser Layer (O(1) per frame) */}
+      <canvas
+        ref={activeCanvasRef}
         width={page.width}
         height={page.height}
         onPointerDown={handlePointerDown}

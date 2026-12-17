@@ -579,6 +579,27 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
                   setJumpRequestMs(ts);
                 }}
                 onDataChange={loadAll}
+                onStrokeAdded={(stroke) => {
+                  setBundles((prev) =>
+                    prev.map((bundle) =>
+                      bundle.page.id === b.page.id
+                        ? { ...bundle, strokes: [...bundle.strokes, stroke] }
+                        : bundle
+                    )
+                  );
+                }}
+                onStrokeRemoved={(strokeId) => {
+                  setBundles((prev) =>
+                    prev.map((bundle) =>
+                      bundle.page.id === b.page.id
+                        ? {
+                            ...bundle,
+                            strokes: bundle.strokes.filter((s) => s.id !== strokeId),
+                          }
+                        : bundle
+                    )
+                  );
+                }}
                 onRegisterUndo={(entry) => {
                   undoStackRef.current.push(entry);
                   redoStackRef.current = [];

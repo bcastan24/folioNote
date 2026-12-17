@@ -15,6 +15,17 @@
 - **Actual**: Without `trailingSlash: true`, Next.js emits `out/note.html` instead of `out/note/index.html`.
 - **Fix**: Added `trailingSlash: true` in `next.config.mjs`, rebuilt `out/`, and verified all 5 Playwright tests pass.
 
+### BUG-03: Fast handwriting drops strokes and glitches on iPad
+- **Severity**: S1
+- **Steps**: Write 10+ consecutive strokes rapidly on a page with Apple Pencil or finger.
+- **Expected**: Every stroke renders smoothly at 120Hz and persists without dropping.
+- **Actual**: Strokes glitched or disappeared mid-writing.
+- **Root Causes**:
+  1. `redrawInk()` re-tessellated every saved stroke on the page via WASM on every `pointermove` frame.
+  2. `onDataChange()` triggered a full IndexedDB `loadAll()` reload on every `pointerup`, racing with the next stroke.
+  3. Stale `activePointersRef` / `suppressStrokeRef` state could cancel fast consecutive strokes.
+- **Fix**: Split `PageCanvas` into a cached saved-ink canvas (`inkCanvasRef` + `ribbonCacheRef`) and an O(1) active-stroke overlay canvas (`activeCanvasRef`), added optimistic stroke commits (`onStrokeAdded` / `onStrokeRemoved`), and isolated single-pointer stroke tracking (`activePointerIdRef`). Verified with `F01-E3` in `e2e/flows.spec.ts`.
+
 ### BUG-02: Physical iPad `.ipa` crashes immediately on launch when sideloaded via AltStore
 - **Severity**: S1 (on physical iPad via AltStore; worked in Xcode iPad Mini 6th gen Simulator)
 - **Steps**: Build unsigned `FolioNote.ipa` on GitHub Actions (`xcodebuild archive` with `CODE_SIGNING_ALLOWED=NO`), install via AltStore on iPad 6th gen (iPadOS 16.6.1), tap app icon.
