@@ -28,7 +28,7 @@ jobs:
       - name: Sync Capacitor iOS assets
         run: npx cap copy ios
 
-      - name: Build unsigned iOS app
+      - name: Archive unsigned iOS app
         run: |
           xcodebuild \
             -project ios/App/App.xcodeproj \
@@ -36,16 +36,17 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
+            -archivePath "$(pwd)/build/App.xcarchive" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            CONFIGURATION_BUILD_DIR="$(pwd)/build/Release-iphoneos" \
-            build
+            archive
 
       - name: Package FolioNote.ipa
         run: |
           mkdir -p Payload
-          cp -R build/Release-iphoneos/App.app Payload/App.app
+          cp -R build/App.xcarchive/Products/Applications/App.app Payload/App.app
+          ls -la Payload/App.app
           zip -r -y FolioNote.ipa Payload
 
       - name: Upload FolioNote.ipa artifact
