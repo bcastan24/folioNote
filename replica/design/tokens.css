@@ -1,0 +1,44 @@
+:root {
+  /* Color roles */
+  --color-bg: #fcfcfd;
+  --color-surface: #f3f5f9;
+  --color-surface-elevated: #ffffff;
+  --color-surface-hover: #e8ecf4;
+  --color-border: #dfe4ee;
+  --color-border-input: #7a8394;
+  --color-text: #131722;
+  --color-text-muted: #525b6c;
+  --color-accent: #3b5bdb;
+  --color-accent-hover: #2f49b8;
+  --color-accent-soft: #edf2ff;
+  --color-on-accent: #ffffff;
+  --color-danger: #c92a2a;
+  --color-on-danger: #ffffff;
+  --color-success: #1b7a48;
+  --color-warning: #9c5700;
+  --color-ink-black: #131722;
+  --color-canvas-bg: #eaedf4;
+
+  /* Typography */
+  --font-sans: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  /* Shadows */
+  --shadow-card: 0 1px 2px rgba(19, 23, 34, 0.05), 0 2px 6px rgba(19, 23, 34, 0.06);
+  --shadow-pop: 0 12px 32px rgba(19, 23, 34, 0.14), 0 2px 6px rgba(19, 23, 34, 0.06);
+
+  /* Motion */
+  --motion-fast: 140ms;
+  --motion-base: 220ms;
+  --motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Layout */
+  --sidebar-width: 264px;
+  --header-height: 52px;
+}

@@ -1,0 +1,38 @@
+feature,area,priority,original,clone,notes
+Create edit and delete notes on an infinite vertical canvas,editor,must,yes,yes,
+Organize notes in nested folders with color coding,library,must,yes,yes,
+Switch between list and grid library views and sort by name or date,library,must,yes,yes,
+Pressure-sensitive Pen and Pencil with customizable color and width presets,ink,must,yes,yes,Rust/WASM Catmull-Rom ribbon smoothing
+Translucent Highlighter tool,ink,must,yes,yes,
+Partial and Whole Eraser modes,ink,must,yes,yes,Rust/WASM segment hit-testing
+Lasso selection tool to move resize recolor and duplicate ink,ink,must,yes,yes,drag-move corner-resize recolor duplicate delete and convert
+Typed Text boxes with rich formatting,editor,must,yes,yes,inline text boxes with bold italic font size and color toolbar
+Import PDFs and documents as multi-page note backgrounds,pdf,must,yes,yes,pdfjs-dist rendering and text indexing
+In-app Document Scanner to capture physical pages as PDFs,pdf,must,yes,yes,camera/photo capture with edge-crop preview saved as PDF page
+Record audio inside a note with level meter and timer,audio,must,yes,yes,MediaRecorder + Web Audio analyser
+Note Replay syncing audio timestamps to ink text and media,audio,must,yes,yes,
+Tap any ink or text in Hand mode to jump audio playback to that moment,audio,must,yes,yes,
+Global and in-note search across titles typed text and PDF text,search,must,yes,yes,
+Page Manager to reorder duplicate copy move and delete pages,pages,must,yes,yes,
+Export notes as PDF images or native archive format,export,must,yes,yes,PDF PNG RTF and .folionote zip archive
+Recently Deleted folder with 30-day retention and recovery,library,must,yes,yes,auto-purge on boot after 30 days
+iCloud sync across Apple devices,sync,must,yes,no,local-first IndexedDB chosen instead of cloud sync
+Calligraphy pen with angle-based stroke width,ink,should,yes,yes,Rust/WASM calligraphy nib angle modulation
+On-device handwriting OCR indexing and search,search,should,yes,partial,PDF and typed text indexed; ink OCR not yet wired
+Convert lassoed handwriting to typed text,conversion,should,yes,yes,client-side Tesseract OCR converts lassoed strokes to TextBox
+Convert lassoed handwritten equations to math objects,conversion,should,yes,partial,placeholder conversion creates math object
+Paper templates (blank ruled grid dot) custom colors and narrow margins,templates,should,yes,yes,
+Tape tool to cover and tap-to-reveal study content,study,should,yes,yes,
+Multi-Note split view (side-by-side or top-bottom) via Note Switcher,multitasking,should,yes,yes,
+Insert photos stickers and sticky notes onto canvas,media,should,yes,yes,
+Lock individual folders with Face ID Touch ID or passcode,security,should,yes,yes,WebCrypto PBKDF2 passcode lock
+One-way Auto-Backup to Google Drive Dropbox OneDrive Box or WebDAV,backup,should,yes,partial,local .folionote archive download in Settings
+Playback speed controls (0.7x-2.0x) and 10s skip on audio replay,audio,should,yes,yes,
+Laser pointer with fading trail for presentations,presentation,could,yes,yes,
+Focus mode (4-finger tap) hiding toolbars into a minimal pill,editor,could,yes,yes,header toggle button
+Custom note covers and default paper template settings,templates,could,yes,partial,default template settings implemented; cover picker UI pending
+Version history restore for individual notes,sync,could,yes,no,
+Notability Gallery (20000+ community templates),templates,could,yes,skip,user-generated and licensed content marketplace
+Notability Cloud real-time collaboration and live cursors,sync,could,yes,skip,proprietary multi-platform server infrastructure
+AI Smart Notes Chat-with-Notes YouTube-to-Note and AI Quizzes,ai,could,yes,skip,server-side AI study suite outside core loop
+Notability Business MDM and Education licensing,admin,could,yes,skip,enterprise/school admin features not applicable

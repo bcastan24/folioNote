@@ -1,0 +1,9 @@
+{
+  "name": "FolioNote",
+  "short_name": "FolioNote",
+  "description": "Local-first handwritten notes, PDF annotation, and audio-synced replay.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2b59e6"
+}
