@@ -9,6 +9,8 @@ import type {
   Note,
   OCRIndex,
   Page,
+  PdfOutlineItem,
+  PdfOutlineRecord,
   Stroke,
   TapeMask,
   Template,
@@ -21,6 +23,7 @@ interface FolioDB extends DBSchema {
   templates: { key: string; value: Template };
   notes: { key: string; value: Note };
   pages: { key: string; value: Page; indexes: { "by-note": string } };
+  pdf_outlines: { key: string; value: PdfOutlineRecord; indexes: { "by-note": string } };
   strokes: { key: string; value: Stroke; indexes: { "by-page": string } };
   text_boxes: { key: string; value: TextBox; indexes: { "by-page": string } };
   media_objects: { key: string; value: MediaObject; indexes: { "by-page": string } };
@@ -32,7 +35,7 @@ interface FolioDB extends DBSchema {
 }
 
 const DB_NAME = "folionote_local_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
 let dbPromise: Promise<IDBPDatabase<FolioDB>> | null = null;
@@ -41,25 +44,53 @@ export function getDb(): Promise<IDBPDatabase<FolioDB>> {
   if (!dbPromise) {
     dbPromise = openDB<FolioDB>(DB_NAME, DB_VERSION, {
       upgrade(db) {
-        db.createObjectStore("folders", { keyPath: "id" });
-        db.createObjectStore("templates", { keyPath: "id" });
-        db.createObjectStore("notes", { keyPath: "id" });
-        const pages = db.createObjectStore("pages", { keyPath: "id" });
-        pages.createIndex("by-note", "noteId");
-        const strokes = db.createObjectStore("strokes", { keyPath: "id" });
-        strokes.createIndex("by-page", "pageId");
-        const textBoxes = db.createObjectStore("text_boxes", { keyPath: "id" });
-        textBoxes.createIndex("by-page", "pageId");
-        const media = db.createObjectStore("media_objects", { keyPath: "id" });
-        media.createIndex("by-page", "pageId");
-        const tapes = db.createObjectStore("tape_masks", { keyPath: "id" });
-        tapes.createIndex("by-page", "pageId");
-        const audio = db.createObjectStore("audio_recordings", { keyPath: "id" });
-        audio.createIndex("by-note", "noteId");
-        const ocr = db.createObjectStore("ocr_index", { keyPath: "id" });
-        ocr.createIndex("by-note", "noteId");
-        db.createObjectStore("blobs");
-        db.createObjectStore("settings", { keyPath: "id" });
+        if (!db.objectStoreNames.contains("folders")) {
+          db.createObjectStore("folders", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("templates")) {
+          db.createObjectStore("templates", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("notes")) {
+          db.createObjectStore("notes", { keyPath: "id" });
+        }
+        if (!db.objectStoreNames.contains("pages")) {
+          const pages = db.createObjectStore("pages", { keyPath: "id" });
+          pages.createIndex("by-note", "noteId");
+        }
+        if (!db.objectStoreNames.contains("pdf_outlines")) {
+          const outlines = db.createObjectStore("pdf_outlines", { keyPath: "id" });
+          outlines.createIndex("by-note", "noteId");
+        }
+        if (!db.objectStoreNames.contains("strokes")) {
+          const strokes = db.createObjectStore("strokes", { keyPath: "id" });
+          strokes.createIndex("by-page", "pageId");
+        }
+        if (!db.objectStoreNames.contains("text_boxes")) {
+          const textBoxes = db.createObjectStore("text_boxes", { keyPath: "id" });
+          textBoxes.createIndex("by-page", "pageId");
+        }
+        if (!db.objectStoreNames.contains("media_objects")) {
+          const media = db.createObjectStore("media_objects", { keyPath: "id" });
+          media.createIndex("by-page", "pageId");
+        }
+        if (!db.objectStoreNames.contains("tape_masks")) {
+          const tapes = db.createObjectStore("tape_masks", { keyPath: "id" });
+          tapes.createIndex("by-page", "pageId");
+        }
+        if (!db.objectStoreNames.contains("audio_recordings")) {
+          const audio = db.createObjectStore("audio_recordings", { keyPath: "id" });
+          audio.createIndex("by-note", "noteId");
+        }
+        if (!db.objectStoreNames.contains("ocr_index")) {
+          const ocr = db.createObjectStore("ocr_index", { keyPath: "id" });
+          ocr.createIndex("by-note", "noteId");
+        }
+        if (!db.objectStoreNames.contains("blobs")) {
+          db.createObjectStore("blobs");
+        }
+        if (!db.objectStoreNames.contains("settings")) {
+          db.createObjectStore("settings", { keyPath: "id" });
+        }
       },
     });
   }
@@ -118,6 +149,10 @@ export async function ensureSeedData(): Promise<void> {
       defaultMarginMode: "standard",
       focusGestureEnabled: true,
       fingerDrawingEnabled: true,
+      pinchZoomEnabled: true,
+      oneFingerScrollWithStylus: true,
+      autoDeselectEraser: false,
+      rulerUnits: "metric",
       ocrLanguage: "en",
       backupProvider: "none",
       updatedAt: new Date().toISOString(),
@@ -456,6 +491,8 @@ export async function permanentlyDeleteNote(noteId: string): Promise<void> {
   }
   const ocrs = await db.getAllFromIndex("ocr_index", "by-note", noteId);
   for (const o of ocrs) await db.delete("ocr_index", o.id);
+  const outlines = await db.getAllFromIndex("pdf_outlines", "by-note", noteId);
+  for (const ol of outlines) await db.delete("pdf_outlines", ol.id);
   await db.delete("notes", noteId);
 }
 
@@ -605,6 +642,42 @@ export async function saveAudioRecording(rec: AudioRecording, blob: Blob): Promi
   await db.put("audio_recordings", rec);
 }
 
+export async function updateAudioRecording(
+  id: string,
+  patch: Partial<AudioRecording>
+): Promise<void> {
+  const db = await getDb();
+  const existing = await db.get("audio_recordings", id);
+  if (!existing) return;
+  await db.put("audio_recordings", {
+    ...existing,
+    ...patch,
+    id: existing.id,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export async function savePdfOutline(
+  noteId: string,
+  pdfAssetKey: string,
+  items: PdfOutlineItem[]
+): Promise<void> {
+  if (items.length === 0) return;
+  const db = await getDb();
+  await db.put("pdf_outlines", {
+    id: uuid(),
+    noteId,
+    pdfAssetKey,
+    items,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export async function listPdfOutlines(noteId: string): Promise<PdfOutlineRecord[]> {
+  const db = await getDb();
+  return db.getAllFromIndex("pdf_outlines", "by-note", noteId);
+}
+
 export async function upsertOcrIndex(
   noteId: string,
   pageId: string,
@@ -711,18 +784,22 @@ export async function searchNotes(
 export async function getSettings(): Promise<AppSettings> {
   const db = await getDb();
   const s = await db.get("settings", "default");
-  if (s) return s;
-  return {
+  const defaults: AppSettings = {
     id: "default",
     defaultPattern: "ruled",
     defaultPaperColorHex: "#ffffff",
     defaultMarginMode: "standard",
     focusGestureEnabled: true,
     fingerDrawingEnabled: true,
+    pinchZoomEnabled: true,
+    oneFingerScrollWithStylus: true,
+    autoDeselectEraser: false,
+    rulerUnits: "metric",
     ocrLanguage: "en",
     backupProvider: "none",
     updatedAt: new Date().toISOString(),
   };
+  return s ? { ...defaults, ...s } : defaults;
 }
 
 export async function saveSettings(patch: Partial<AppSettings>): Promise<AppSettings> {

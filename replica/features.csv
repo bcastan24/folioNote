@@ -1,36 +1,47 @@
 feature,area,priority,original,clone,notes
 Create edit and delete notes on an infinite vertical canvas,editor,must,yes,yes,
 Organize notes in nested folders with color coding,library,must,yes,yes,
+Favorites smart view and quick star toggle on note cards,library,should,yes,yes,Favorites smart view in sidebar and star toggle on note cards
 Switch between list and grid library views and sort by name or date,library,must,yes,yes,
-Pressure-sensitive Pen and Pencil with customizable color and width presets,ink,must,yes,yes,Rust/WASM Catmull-Rom ribbon smoothing
+Pressure-sensitive Pen and Pencil with customizable color and width presets,ink,must,yes,yes,Native non-passive touchstart Scribble block + rAF batching + Rust/WASM smoothing and decimation
+Stylus palm rejection with one-finger scrolling and Apple Pencil hover,ink,must,yes,yes,Settings-wired palm rejection with 1-finger scroll pan-x pan-y and overlay pass-through
+Pinch-to-zoom and zoom controls across PDFs and canvas pages,pdf,must,yes,yes,Two-finger pinch-to-zoom Ctrl+wheel zoom floating ZoomControls pill and DPR PDF re-render
+Zoom View magnified writing box with auto-scroll advance,editor,should,yes,yes,ZoomViewPane bottom precision writing box with auto-advance right margin and target frame
 Translucent Highlighter tool,ink,must,yes,yes,
-Partial and Whole Eraser modes,ink,must,yes,yes,Rust/WASM segment hit-testing
-Lasso selection tool to move resize recolor and duplicate ink,ink,must,yes,yes,drag-move corner-resize recolor duplicate delete and convert
+Partial and Whole Eraser modes with undo support,ink,must,yes,yes,Rust/WASM split_stroke_at_eraser clean stroke splitting with Undo/Redo support
+Auto-deselect eraser returning to previous tool after lifting stylus,ink,should,yes,yes,Toggleable in Eraser tray and Settings; restores previous writing tool on pointerup
+Lasso selection tool to move resize recolor and duplicate ink,ink,must,yes,yes,drag-move corner-resize recolor duplicate delete convert and Undo/Redo support
 Typed Text boxes with rich formatting,editor,must,yes,yes,inline text boxes with bold italic font size and color toolbar
-Import PDFs and documents as multi-page note backgrounds,pdf,must,yes,yes,pdfjs-dist rendering and text indexing
-In-app Document Scanner to capture physical pages as PDFs,pdf,must,yes,yes,camera/photo capture with edge-crop preview saved as PDF page
+Import PDFs and documents as multi-page note backgrounds,pdf,must,yes,yes,Cached PDFDocumentProxy IntersectionObserver virtualization and DPR zoom re-rendering
+PDF Outlines and Table of Contents navigation in Page Manager,pdf,should,yes,yes,Extracts doc.getOutline() into IndexedDB pdf_outlines with Outline tab in PageManagerModal
+In-app Document Scanner to capture physical pages as PDFs,pdf,must,yes,yes,camera/photo capture with edge-crop sliders saved as PDF page
 Record audio inside a note with level meter and timer,audio,must,yes,yes,MediaRecorder + Web Audio analyser
+Audio clip rename split and trim editing,audio,should,yes,partial,AudioBar supports inline clip rename and multiple recordings; waveform split/trim pending
 Note Replay syncing audio timestamps to ink text and media,audio,must,yes,yes,
 Tap any ink or text in Hand mode to jump audio playback to that moment,audio,must,yes,yes,
-Global and in-note search across titles typed text and PDF text,search,must,yes,yes,
+Global and in-note search across titles typed text and PDF text,search,must,yes,partial,Global search works across title/text/PDF; in-note search inside S09 searches page numbers only
 Page Manager to reorder duplicate copy move and delete pages,pages,must,yes,yes,
-Export notes as PDF images or native archive format,export,must,yes,yes,PDF PNG RTF and .folionote zip archive
+Export notes as PDF images or native archive format,export,must,yes,yes,PDF/PNG export composites PDF background pages mediaObjects strokes and textBoxes
 Recently Deleted folder with 30-day retention and recovery,library,must,yes,yes,auto-purge on boot after 30 days
 iCloud sync across Apple devices,sync,must,yes,no,local-first IndexedDB chosen instead of cloud sync
 Calligraphy pen with angle-based stroke width,ink,should,yes,yes,Rust/WASM calligraphy nib angle modulation
-On-device handwriting OCR indexing and search,search,should,yes,partial,PDF and typed text indexed; ink OCR not yet wired
+Shape detection snap and dashed or dotted line styles,ink,should,yes,yes,Rust/WASM detect_and_snap_shape hold-to-snap and dashed/dotted line styles in ToolboxBar
+Ruler tool for straight lines and angle measurement,ink,should,yes,yes,Interactive draggable/rotatable RulerOverlay with Rust/WASM snap_to_ruler projection
+On-device handwriting OCR indexing and search,search,should,yes,partial,PDF and Lasso->Text OCR work; automatic background ink OCR indexing not wired
 Convert lassoed handwriting to typed text,conversion,should,yes,yes,client-side Tesseract OCR converts lassoed strokes to TextBox
-Convert lassoed handwritten equations to math objects,conversion,should,yes,partial,placeholder conversion creates math object
-Paper templates (blank ruled grid dot) custom colors and narrow margins,templates,should,yes,yes,
+Convert lassoed handwritten equations to math objects,conversion,should,yes,partial,placeholder conversion creates math object with hardcoded formula
+Paper templates (blank ruled grid dot) custom colors and narrow margins,templates,should,yes,yes,PaperTemplateModal applies to active page or all pages
 Tape tool to cover and tap-to-reveal study content,study,should,yes,yes,
-Multi-Note split view (side-by-side or top-bottom) via Note Switcher,multitasking,should,yes,yes,
+Multi-Note split view (side-by-side or top-bottom) via Note Switcher,multitasking,should,yes,partial,Second pane is read-only hand mode instead of editable
 Insert photos stickers and sticky notes onto canvas,media,should,yes,yes,
+Web Clip live link cards inserted onto canvas,media,should,yes,yes,Web Clip insertion modal and clickable link card rendering on PageCanvas
 Lock individual folders with Face ID Touch ID or passcode,security,should,yes,yes,WebCrypto PBKDF2 passcode lock
-One-way Auto-Backup to Google Drive Dropbox OneDrive Box or WebDAV,backup,should,yes,partial,local .folionote archive download in Settings
+One-way Auto-Backup to Google Drive Dropbox OneDrive Box or WebDAV,backup,should,yes,partial,local .folionote archive download in Settings (exports latest note only)
 Playback speed controls (0.7x-2.0x) and 10s skip on audio replay,audio,should,yes,yes,
 Laser pointer with fading trail for presentations,presentation,could,yes,yes,
-Focus mode (4-finger tap) hiding toolbars into a minimal pill,editor,could,yes,yes,header toggle button
-Custom note covers and default paper template settings,templates,could,yes,partial,default template settings implemented; cover picker UI pending
+Presentation mode hiding toolbars for clean screen sharing,presentation,could,yes,yes,Clean presentation toggle hiding toolbars while keeping laser pointer active
+Focus mode (4-finger tap) hiding toolbars into a minimal pill,editor,could,yes,yes,Header toggle button and 4-finger tap gesture wired in PageCanvas
+Custom note covers and default paper template settings,templates,could,yes,partial,default template settings implemented; cover picker UI and templates store unused
 Version history restore for individual notes,sync,could,yes,no,
 Notability Gallery (20000+ community templates),templates,could,yes,skip,user-generated and licensed content marketplace
 Notability Cloud real-time collaboration and live cursors,sync,could,yes,skip,proprietary multi-platform server infrastructure

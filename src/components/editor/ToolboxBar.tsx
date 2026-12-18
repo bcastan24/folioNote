@@ -11,10 +11,11 @@ import {
   PenTool,
   Plus,
   Pointer,
+  Ruler,
   SquareDashedBottom,
   Type,
 } from "lucide-react";
-import type { EraserMode, ToolType } from "@/lib/data/types";
+import type { EraserMode, StrokeStyle, ToolType } from "@/lib/data/types";
 
 export const PALETTE_48 = [
   "#14171c", "#374151", "#6b7280", "#9ca3af", "#d1d5db", "#ffffff",
@@ -34,10 +35,18 @@ export interface ToolboxBarProps {
   onChangeColor: (hex: string) => void;
   strokeWidth: number;
   onChangeWidth: (w: number) => void;
+  strokeStyle: StrokeStyle;
+  onChangeStrokeStyle: (s: StrokeStyle) => void;
+  shapeSnapEnabled: boolean;
+  onToggleShapeSnap: () => void;
   eraserMode: EraserMode;
   onChangeEraserMode: (m: EraserMode) => void;
+  autoDeselectEraser: boolean;
+  onToggleAutoDeselectEraser: () => void;
   tapeWidth: number;
   onChangeTapeWidth: (w: number) => void;
+  rulerOpen: boolean;
+  onToggleRuler: () => void;
   onOpenInsert: () => void;
   focusMode: boolean;
 }
@@ -62,10 +71,18 @@ export function ToolboxBar({
   onChangeColor,
   strokeWidth,
   onChangeWidth,
+  strokeStyle,
+  onChangeStrokeStyle,
+  shapeSnapEnabled,
+  onToggleShapeSnap,
   eraserMode,
   onChangeEraserMode,
+  autoDeselectEraser,
+  onToggleAutoDeselectEraser,
   tapeWidth,
   onChangeTapeWidth,
+  rulerOpen,
+  onToggleRuler,
   onOpenInsert,
   focusMode,
 }: ToolboxBarProps) {
@@ -91,7 +108,10 @@ export function ToolboxBar({
   }, [trayOpen]);
 
   const handleToolClick = (id: ToolType) => {
-    if (activeTool === id && ["pen", "calligraphy", "pencil", "highlighter", "eraser", "tape"].includes(id)) {
+    if (
+      activeTool === id &&
+      ["pen", "calligraphy", "pencil", "highlighter", "eraser", "tape"].includes(id)
+    ) {
       setTrayOpen((prev) => !prev);
     } else {
       onSelectTool(id);
@@ -133,6 +153,21 @@ export function ToolboxBar({
             <div className="mx-1 h-5 w-px bg-border shrink-0" />
             <button
               type="button"
+              aria-label="Toggle ruler"
+              aria-pressed={rulerOpen}
+              title="Ruler"
+              onClick={onToggleRuler}
+              className={[
+                "flex h-9 w-9 shrink-0 items-center justify-center rounded-pill transition-colors",
+                rulerOpen
+                  ? "bg-accent-soft text-accent"
+                  : "text-text-muted hover:bg-surface-hover hover:text-text",
+              ].join(" ")}
+            >
+              <Ruler className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               aria-label="Tool style and color"
               onClick={() => setTrayOpen((p) => !p)}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-pill border border-border hover:bg-surface-hover"
@@ -162,25 +197,35 @@ export function ToolboxBar({
           className="animate-pop-in absolute top-14 z-30 w-72 rounded-lg border border-border bg-surface-elevated p-3 shadow-pop space-y-3"
         >
           {activeTool === "eraser" ? (
-            <div className="space-y-2">
-              <p className="text-xs font-semibold text-text">Eraser Mode</p>
-              <div className="grid grid-cols-2 gap-2">
-                {(["whole", "partial"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => onChangeEraserMode(mode)}
-                    className={[
-                      "rounded-md border px-3 py-1.5 text-xs font-medium capitalize",
-                      eraserMode === mode
-                        ? "border-accent bg-accent-soft text-accent"
-                        : "border-border text-text-muted hover:bg-surface-hover",
-                    ].join(" ")}
-                  >
-                    {mode}
-                  </button>
-                ))}
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-text">Eraser Mode</p>
+                <div className="grid grid-cols-2 gap-2">
+                  {(["whole", "partial"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => onChangeEraserMode(mode)}
+                      className={[
+                        "rounded-md border px-3 py-1.5 text-xs font-medium capitalize",
+                        eraserMode === mode
+                          ? "border-accent bg-accent-soft text-accent"
+                          : "border-border text-text-muted hover:bg-surface-hover",
+                      ].join(" ")}
+                    >
+                      {mode}
+                    </button>
+                  ))}
+                </div>
               </div>
+              <label className="flex items-center justify-between text-xs text-text cursor-pointer border-t border-border pt-2">
+                <span>Auto-deselect after erase</span>
+                <input
+                  type="checkbox"
+                  checked={autoDeselectEraser}
+                  onChange={onToggleAutoDeselectEraser}
+                />
+              </label>
             </div>
           ) : activeTool === "tape" ? (
             <div className="space-y-2">
@@ -220,6 +265,36 @@ export function ToolboxBar({
                   className="w-full accent-accent"
                 />
               </div>
+
+              <div>
+                <p className="text-xs font-medium text-text mb-1.5">Line Style</p>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(["solid", "dashed", "dotted"] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      onClick={() => onChangeStrokeStyle(st)}
+                      className={[
+                        "rounded-md border py-1 text-xs font-medium capitalize",
+                        strokeStyle === st
+                          ? "border-accent bg-accent-soft text-accent"
+                          : "border-border text-text-muted hover:bg-surface-hover",
+                      ].join(" ")}
+                    >
+                      {st}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between text-xs text-text cursor-pointer">
+                <span>Hold-to-snap shapes</span>
+                <input
+                  type="checkbox"
+                  checked={shapeSnapEnabled}
+                  onChange={onToggleShapeSnap}
+                />
+              </label>
 
               <div>
                 <p className="text-xs font-medium text-text mb-1.5">48 Custom Colors</p>

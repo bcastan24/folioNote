@@ -6,11 +6,16 @@ import { Button } from "@/components/ui/Button";
 import { SearchInput } from "@/components/ui/SearchInput";
 import { ModalSheet } from "@/components/ui/ModalSheet";
 import { Toast } from "@/components/ui/Toast";
+import { ZoomControls } from "@/components/editor/ZoomControls";
+import { RulerOverlay } from "@/components/editor/RulerOverlay";
 
 export default function DesignShowcasePage() {
   const [search, setSearch] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [activeTool, setActiveTool] = useState("pen");
+  const [zoomScale, setZoomScale] = useState(1);
+  const [zoomViewOpen, setZoomViewOpen] = useState(false);
+  const [ruler, setRuler] = useState({ rx: 220, ry: 56, angleDeg: 0 });
 
   return (
     <main className="mx-auto max-w-4xl space-y-8 p-6">
@@ -93,6 +98,31 @@ export default function DesignShowcasePage() {
               Open Modal Sheet
             </Button>
           </div>
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-text">Zoom Pill &amp; Ruler Overlay</h2>
+        <div className="flex flex-wrap items-center gap-4">
+          <ZoomControls
+            zoomScale={zoomScale}
+            onZoomIn={() => setZoomScale((z) => Math.min(4, +(z + 0.25).toFixed(2)))}
+            onZoomOut={() => setZoomScale((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}
+            onResetZoom={() => setZoomScale(1)}
+            onFitWidth={() => setZoomScale(1)}
+            zoomViewOpen={zoomViewOpen}
+            onToggleZoomView={() => setZoomViewOpen((p) => !p)}
+          />
+        </div>
+        <div className="relative h-28 w-full max-w-md overflow-hidden rounded-md border border-border bg-surface-elevated">
+          <RulerOverlay
+            ruler={ruler}
+            pageWidth={440}
+            pageHeight={112}
+            units="metric"
+            onChange={setRuler}
+            onClose={() => setRuler({ rx: 220, ry: 56, angleDeg: 0 })}
+          />
         </div>
       </section>
 

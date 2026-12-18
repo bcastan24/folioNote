@@ -349,4 +349,82 @@ test.describe("FolioNote E2E Flows", () => {
 
     expect(errors).toEqual([]);
   });
+
+  test("F03-Z1 & F01-E7: Zoom controls, Zoom View, Ruler overlay, and stylus pointercancel + overlay pass-through", async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+
+    await page.goto("/");
+    await page.getByRole("button", { name: /New Note/i }).click();
+    await page.waitForURL(/\/note\/?\?id=/);
+
+    // Zoom controls (+ / - / Reset / Zoom Box)
+    await page.getByRole("button", { name: "Zoom in" }).click();
+    await expect(page.getByRole("button", { name: /Reset zoom from 125% to 100%/i })).toBeVisible();
+    await page.getByRole("button", { name: /Reset zoom from 125% to 100%/i }).click();
+    await expect(page.getByRole("button", { name: /Reset zoom from 100% to 100%/i })).toBeVisible();
+
+    await page.getByRole("button", { name: "Toggle Zoom View precision box" }).click();
+    await expect(page.getByText(/Zoom View · Page 1/)).toBeVisible();
+    await page.getByRole("button", { name: "Close Zoom View" }).click();
+
+    // Ruler overlay toggle
+    await page.getByRole("button", { name: "Toggle ruler" }).click();
+    await expect(page.getByRole("region", { name: "Ruler overlay" })).toBeVisible();
+    await page.getByRole("button", { name: "Close ruler" }).click();
+
+    // Stylus pointercancel resilience (WebKit cancelling a pen stroke still commits collected points)
+    const canvas = page.locator("canvas").last();
+    await canvas.evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      el.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          pointerId: 77,
+          pointerType: "pen",
+          clientX: rect.left + 80,
+          clientY: rect.top + 100,
+          pressure: 0.7,
+        })
+      );
+      el.dispatchEvent(
+        new PointerEvent("pointermove", {
+          bubbles: true,
+          pointerId: 77,
+          pointerType: "pen",
+          clientX: rect.left + 150,
+          clientY: rect.top + 130,
+          pressure: 0.7,
+        })
+      );
+      el.dispatchEvent(
+        new PointerEvent("pointercancel", {
+          bubbles: true,
+          pointerId: 77,
+          pointerType: "pen",
+          clientX: rect.left + 150,
+          clientY: rect.top + 130,
+          pressure: 0,
+        })
+      );
+    });
+
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.getByRole("button", { name: "Lasso" }).click();
+      await page.mouse.move(box.x + 60, box.y + 80);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 170, box.y + 80);
+      await page.mouse.move(box.x + 170, box.y + 150);
+      await page.mouse.move(box.x + 60, box.y + 150);
+      await page.mouse.move(box.x + 60, box.y + 80);
+      await page.mouse.up();
+      await expect(page.getByText(/1 sel/)).toBeVisible();
+    }
+
+    expect(errors).toEqual([]);
+  });
 });

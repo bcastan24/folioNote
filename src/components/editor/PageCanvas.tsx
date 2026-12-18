@@ -20,17 +20,24 @@ import type {
   MediaObject,
   Page,
   Stroke,
+  StrokeStyle,
   TapeMask,
   TextBox,
   ToolType,
 } from "@/lib/data/types";
 import {
   computeStrokeBbox,
+  decimateStrokePoints,
+  detectAndSnapShape,
   hitTestStroke,
   pointInLassoPolygon,
   smoothStrokeRibbon,
+  snapPointToRuler,
+  splitStrokeAtEraser,
   type RawStrokePoint,
 } from "@/lib/wasm/inkEngine";
+import { RulerOverlay, type RulerState } from "@/components/editor/RulerOverlay";
+import type { ZoomBoxRegion } from "@/components/editor/ZoomViewPane";
 
 export interface PageCanvasProps {
   page: Page;
@@ -41,8 +48,13 @@ export interface PageCanvasProps {
   activeTool: ToolType;
   colorHex: string;
   strokeWidth: number;
+  strokeStyle?: StrokeStyle;
+  shapeSnapEnabled?: boolean;
   eraserMode: EraserMode;
+  autoDeselectEraser?: boolean;
+  onAutoDeselectEraser?: () => void;
   tapeWidth: number;
+  zoomScale?: number;
   isRecording: boolean;
   recordingStartPerfMs: number | null;
   activeRecordingId: string | null;
@@ -56,9 +68,27 @@ export interface PageCanvasProps {
   onRegisterUndo: (entry: { undo: () => Promise<void>; redo: () => Promise<void> }) => void;
   onTwoFingerTap?: () => void;
   onThreeFingerTap?: () => void;
+  onFourFingerTap?: () => void;
   applePencilOnly?: boolean;
+  oneFingerScrollWithStylus?: boolean;
   onPenDetected?: () => void;
+  ruler?: RulerState | null;
+  rulerUnits?: "metric" | "imperial";
+  onRulerChange?: (next: RulerState) => void;
+  onCloseRuler?: () => void;
+  zoomBoxRegion?: ZoomBoxRegion | null;
+  onSelectZoomBoxPoint?: (x: number, y: number) => void;
 }
+
+const DRAWING_TOOLS = new Set<ToolType>([
+  "pen",
+  "calligraphy",
+  "pencil",
+  "highlighter",
+  "eraser",
+  "lasso",
+  "laser",
+]);
 
 export function PageCanvas({
   page,
@@ -69,8 +99,13 @@ export function PageCanvas({
   activeTool,
   colorHex,
   strokeWidth,
+  strokeStyle = "solid",
+  shapeSnapEnabled = false,
   eraserMode,
+  autoDeselectEraser = false,
+  onAutoDeselectEraser,
   tapeWidth,
+  zoomScale = 1,
   isRecording,
   recordingStartPerfMs,
   activeRecordingId,
@@ -84,19 +119,36 @@ export function PageCanvas({
   onRegisterUndo,
   onTwoFingerTap,
   onThreeFingerTap,
+  onFourFingerTap,
   applePencilOnly = false,
+  oneFingerScrollWithStylus = true,
   onPenDetected,
+  ruler = null,
+  rulerUnits = "metric",
+  onRulerChange,
+  onCloseRuler,
+  zoomBoxRegion = null,
+  onSelectZoomBoxPoint,
 }: PageCanvasProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
   const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement>(null);
   const activeCanvasRef = useRef<HTMLCanvasElement>(null);
   const ribbonCacheRef = useRef<Map<string, { key: string; ribbon: Float32Array }>>(new Map());
+
+  const [isNearViewport, setIsNearViewport] = useState(true);
 
   const drawingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const activePointerTypeRef = useRef<string | null>(null);
   const activeTouchCountRef = useRef<number>(0);
   const suppressStrokeRef = useRef(false);
+  const strokeRectRef = useRef<DOMRect | null>(null);
+  const rafScheduledRef = useRef<number | null>(null);
+  const winCleanupRef = useRef<(() => void) | null>(null);
+  const erasedInDragRef = useRef<Set<string>>(new Set());
+  const shapeSnapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const touchGestureRef = useRef<{
     maxTouches: number;
     startTime: number;
@@ -104,6 +156,7 @@ export function PageCanvas({
     startX: number;
     startY: number;
   } | null>(null);
+
   const draggingSelectionRef = useRef(false);
   const resizingSelectionRef = useRef<{
     anchorX: number;
@@ -129,6 +182,67 @@ export function PageCanvas({
     dy: number;
   } | null>(null);
 
+  // Latest prop refs for non-passive native listeners
+  const gestureCallbacksRef = useRef({
+    onTwoFingerTap,
+    onThreeFingerTap,
+    onFourFingerTap,
+  });
+  gestureCallbacksRef.current = { onTwoFingerTap, onThreeFingerTap, onFourFingerTap };
+
+  const renderDpr =
+    Math.min(typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1, 2) *
+    (zoomScale > 1.5 ? 1.5 : 1);
+
+  // Viewport virtualization for large multi-page PDFs
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          setIsNearViewport(entry.isIntersecting);
+        }
+      },
+      { rootMargin: "700px 0px" }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  // Render PDF background with cached document proxy & zoom DPR scaling
+  useEffect(() => {
+    let cancelled = false;
+    const canvas = pdfCanvasRef.current;
+    if (!page.pdfAssetKey || !page.pdfPageNumber || !canvas) return;
+
+    if (!isNearViewport) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
+
+    const timer = setTimeout(async () => {
+      const blob = await getBlob(page.pdfAssetKey!);
+      if (!blob || cancelled || !pdfCanvasRef.current) return;
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      const targetScale = Math.min(dpr * Math.max(1, zoomScale), 3);
+      await renderPdfPageToCanvas(
+        blob,
+        page.pdfPageNumber!,
+        pdfCanvasRef.current,
+        page.width,
+        page.pdfAssetKey!,
+        targetScale
+      );
+    }, zoomScale === 1 ? 0 : 120);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [page.pdfAssetKey, page.pdfPageNumber, page.width, zoomScale, isNearViewport]);
+
   const getSelectionBbox = (): [number, number, number, number] | null => {
     const selected = strokes.filter((s) => selectedStrokeIds.has(s.id));
     if (selected.length === 0) return null;
@@ -145,30 +259,39 @@ export function PageCanvas({
     return [minX - 8, minY - 8, maxX + 8, maxY + 8];
   };
 
-  // Render PDF background if this page came from an imported PDF
-  useEffect(() => {
-    let cancelled = false;
-    if (!page.pdfAssetKey || !page.pdfPageNumber || !pdfCanvasRef.current) return;
-    (async () => {
-      const blob = await getBlob(page.pdfAssetKey!);
-      if (!blob || cancelled || !pdfCanvasRef.current) return;
-      await renderPdfPageToCanvas(blob, page.pdfPageNumber!, pdfCanvasRef.current, page.width);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [page.pdfAssetKey, page.pdfPageNumber, page.width]);
-
-  const drawRibbonArray = (
+  const drawStyledStroke = (
     ctx: CanvasRenderingContext2D,
-    ribbon: Float32Array,
-    firstPoint: RawStrokePoint | undefined,
+    points: RawStrokePoint[],
     width: number,
     color: string,
-    alpha: number
+    style: StrokeStyle,
+    toolType: Stroke["toolType"],
+    alpha: number,
+    cachedRibbon?: Float32Array
   ) => {
+    if (points.length === 0) return;
     ctx.save();
     ctx.globalAlpha = alpha;
+
+    if (style === "dashed" || style === "dotted") {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.setLineDash(style === "dashed" ? [width * 3, width * 2] : [1, width * 2.2]);
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x, points[i].y);
+      }
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+
+    const ribbon =
+      cachedRibbon ??
+      smoothStrokeRibbon(points, width, toolType === "calligraphy" ? "calligraphy" : "round");
     ctx.fillStyle = color;
     const pairCount = ribbon.length / 4;
     if (pairCount >= 2) {
@@ -182,29 +305,12 @@ export function PageCanvas({
       }
       ctx.closePath();
       ctx.fill();
-    } else if (firstPoint) {
+    } else {
       ctx.beginPath();
-      ctx.arc(firstPoint.x, firstPoint.y, width / 2, 0, Math.PI * 2);
+      ctx.arc(points[0].x, points[0].y, width / 2, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
-  };
-
-  const drawRibbon = (
-    ctx: CanvasRenderingContext2D,
-    points: RawStrokePoint[],
-    width: number,
-    color: string,
-    toolType: Stroke["toolType"],
-    alpha: number
-  ) => {
-    if (points.length === 0) return;
-    const ribbon = smoothStrokeRibbon(
-      points,
-      width,
-      toolType === "calligraphy" ? "calligraphy" : "round"
-    );
-    drawRibbonArray(ctx, ribbon, points[0], width, color, alpha);
   };
 
   const redrawSavedInk = () => {
@@ -213,6 +319,7 @@ export function PageCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    ctx.setTransform(renderDpr, 0, 0, renderDpr, 0, 0);
     ctx.clearRect(0, 0, page.width, page.height);
 
     const isTransformingSelection =
@@ -227,18 +334,31 @@ export function PageCanvas({
         alpha = s.audioTimestampMs <= playbackMs ? alpha : alpha * 0.22;
       }
 
-      const cacheKey = `${s.updatedAt}:${s.width}:${s.toolType}`;
-      let cached = ribbonCacheRef.current.get(s.id);
-      if (!cached || cached.key !== cacheKey) {
-        const ribbon = smoothStrokeRibbon(
-          s.points,
-          s.width,
-          s.toolType === "calligraphy" ? "calligraphy" : "round"
-        );
-        cached = { key: cacheKey, ribbon };
-        ribbonCacheRef.current.set(s.id, cached);
+      let cachedRibbon: Float32Array | undefined;
+      if (s.style === "solid" || !s.style) {
+        const cacheKey = `${s.updatedAt}:${s.width}:${s.toolType}`;
+        let cached = ribbonCacheRef.current.get(s.id);
+        if (!cached || cached.key !== cacheKey) {
+          const ribbon = smoothStrokeRibbon(
+            s.points,
+            s.width,
+            s.toolType === "calligraphy" ? "calligraphy" : "round"
+          );
+          cached = { key: cacheKey, ribbon };
+          ribbonCacheRef.current.set(s.id, cached);
+        }
+        cachedRibbon = cached.ribbon;
       }
-      drawRibbonArray(ctx, cached.ribbon, s.points[0], s.width, s.colorHex, alpha);
+      drawStyledStroke(
+        ctx,
+        s.points,
+        s.width,
+        s.colorHex,
+        s.style || "solid",
+        s.toolType,
+        alpha,
+        cachedRibbon
+      );
     }
 
     if (!isTransformingSelection) {
@@ -276,6 +396,7 @@ export function PageCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    ctx.setTransform(renderDpr, 0, 0, renderDpr, 0, 0);
     ctx.clearRect(0, 0, page.width, page.height);
 
     const { dx: dragDx, dy: dragDy } = draggingSelectionRef.current
@@ -298,7 +419,15 @@ export function PageCanvas({
       for (const s of strokes) {
         if (!selectedStrokeIds.has(s.id)) continue;
         const alpha = s.toolType === "highlighter" ? 0.35 : 1;
-        drawRibbon(ctx, s.points.map(transformPoint), s.width, s.colorHex, s.toolType, alpha);
+        drawStyledStroke(
+          ctx,
+          s.points.map(transformPoint),
+          s.width,
+          s.colorHex,
+          s.style || "solid",
+          s.toolType,
+          alpha
+        );
       }
 
       const selBox = getSelectionBbox();
@@ -321,7 +450,6 @@ export function PageCanvas({
       }
     }
 
-    // Draw active in-progress stroke
     if (
       drawingRef.current &&
       currentPointsRef.current.length > 0 &&
@@ -330,17 +458,17 @@ export function PageCanvas({
         activeTool === "pencil" ||
         activeTool === "highlighter")
     ) {
-      drawRibbon(
+      drawStyledStroke(
         ctx,
         currentPointsRef.current,
         strokeWidth,
         colorHex,
+        strokeStyle,
         activeTool,
         activeTool === "highlighter" ? 0.35 : 1
       );
     }
 
-    // Draw lasso polygon
     if (lassoPolyRef.current.length > 1) {
       ctx.save();
       ctx.strokeStyle = "#2b59e6";
@@ -355,7 +483,6 @@ export function PageCanvas({
       ctx.restore();
     }
 
-    // Draw laser pointer trail
     const now = performance.now();
     laserPointsRef.current = laserPointsRef.current.filter((p) => now - p.t < 750);
     if (laserPointsRef.current.length > 1) {
@@ -373,6 +500,14 @@ export function PageCanvas({
     }
   };
 
+  const scheduleActiveRedraw = () => {
+    if (rafScheduledRef.current !== null) return;
+    rafScheduledRef.current = requestAnimationFrame(() => {
+      rafScheduledRef.current = null;
+      redrawActiveLayer();
+    });
+  };
+
   const redrawInk = () => {
     redrawSavedInk();
     redrawActiveLayer();
@@ -382,45 +517,337 @@ export function PageCanvas({
     redrawSavedInk();
     redrawActiveLayer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [strokes, playbackMs, selectedStrokeIds, page.width, page.height]);
+  }, [strokes, playbackMs, selectedStrokeIds, page.width, page.height, renderDpr]);
 
-  const toCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>): RawStrokePoint => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const scaleX = page.width / rect.width;
-    const scaleY = page.height / rect.height;
+  useEffect(() => {
+    return () => {
+      if (rafScheduledRef.current !== null) cancelAnimationFrame(rafScheduledRef.current);
+      if (shapeSnapTimerRef.current) clearTimeout(shapeSnapTimerRef.current);
+      winCleanupRef.current?.();
+    };
+  }, []);
+
+  // Native non-passive touch listeners so iOS WebKit Scribble & scroll-bounce are genuinely suppressed
+  useEffect(() => {
+    const canvas = activeCanvasRef.current;
+    if (!canvas) return;
+
+    const onNativeTouchStart = (e: TouchEvent) => {
+      const touches = Array.from(e.touches);
+      const hasStylus = touches.some(
+        (t) => (t as Touch & { touchType?: string }).touchType === "stylus"
+      );
+      if (hasStylus) {
+        e.preventDefault();
+      }
+
+      const directTouches = touches.filter(
+        (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+      );
+      activeTouchCountRef.current = directTouches.length;
+
+      if (directTouches.length >= 2) {
+        // Multi-finger touch: prevent palm/finger strokes without ever touching an active pen stroke
+        if (activePointerTypeRef.current !== "pen") {
+          suppressStrokeRef.current = true;
+          drawingRef.current = false;
+          currentPointsRef.current = [];
+          lassoPolyRef.current = [];
+          scheduleActiveRedraw();
+        }
+        const t = directTouches[0];
+        const prev = touchGestureRef.current;
+        touchGestureRef.current = {
+          maxTouches: Math.max(prev?.maxTouches ?? 0, directTouches.length),
+          startTime: prev?.startTime ?? performance.now(),
+          moved: prev?.moved ?? false,
+          startX: prev?.startX ?? t.clientX,
+          startY: prev?.startY ?? t.clientY,
+        };
+      }
+    };
+
+    const onNativeTouchMove = (e: TouchEvent) => {
+      const touches = Array.from(e.touches);
+      const hasStylus = touches.some(
+        (t) => (t as Touch & { touchType?: string }).touchType === "stylus"
+      );
+      if (hasStylus) {
+        e.preventDefault();
+      }
+      const g = touchGestureRef.current;
+      if (g && touches.length > 0) {
+        const t = touches[0];
+        if (Math.hypot(t.clientX - g.startX, t.clientY - g.startY) > 16) {
+          g.moved = true;
+        }
+      }
+    };
+
+    const onNativeTouchEnd = (e: TouchEvent) => {
+      const directTouches = Array.from(e.touches).filter(
+        (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+      );
+      activeTouchCountRef.current = directTouches.length;
+      if (directTouches.length === 0) {
+        suppressStrokeRef.current = false;
+      }
+      const g = touchGestureRef.current;
+      if (!g) return;
+      if (directTouches.length === 0) {
+        touchGestureRef.current = null;
+        const elapsed = performance.now() - g.startTime;
+        if (!g.moved && elapsed < 350) {
+          if (g.maxTouches === 2) {
+            e.preventDefault();
+            gestureCallbacksRef.current.onTwoFingerTap?.();
+          } else if (g.maxTouches === 3) {
+            e.preventDefault();
+            gestureCallbacksRef.current.onThreeFingerTap?.();
+          } else if (g.maxTouches === 4) {
+            e.preventDefault();
+            gestureCallbacksRef.current.onFourFingerTap?.();
+          }
+        }
+      }
+    };
+
+    canvas.addEventListener("touchstart", onNativeTouchStart, { passive: false });
+    canvas.addEventListener("touchmove", onNativeTouchMove, { passive: false });
+    canvas.addEventListener("touchend", onNativeTouchEnd, { passive: false });
+    canvas.addEventListener("touchcancel", onNativeTouchEnd, { passive: false });
+    return () => {
+      canvas.removeEventListener("touchstart", onNativeTouchStart);
+      canvas.removeEventListener("touchmove", onNativeTouchMove);
+      canvas.removeEventListener("touchend", onNativeTouchEnd);
+      canvas.removeEventListener("touchcancel", onNativeTouchEnd);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const toCanvasCoords = (
+    clientX: number,
+    clientY: number,
+    pressure: number,
+    tiltX: number,
+    rect: DOMRect
+  ): RawStrokePoint => {
+    const scaleX = page.width / (rect.width || page.width);
+    const scaleY = page.height / (rect.height || page.height);
+    let x = (clientX - rect.left) * scaleX;
+    let y = (clientY - rect.top) * scaleY;
+    if (
+      ruler &&
+      (activeTool === "pen" ||
+        activeTool === "calligraphy" ||
+        activeTool === "pencil" ||
+        activeTool === "highlighter")
+    ) {
+      const snapped = snapPointToRuler(x, y, ruler.rx, ruler.ry, ruler.angleDeg, 26);
+      if (snapped) {
+        x = snapped.x;
+        y = snapped.y;
+      }
+    }
     return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
-      pressure: e.pressure && e.pressure > 0 ? e.pressure : 0.5,
-      tiltX: e.tiltX || 0,
+      x,
+      y,
+      pressure: pressure && pressure > 0 ? pressure : 0.5,
+      tiltX: tiltX || 0,
     };
   };
 
-  const handlePointerDown = async (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const eraseAt = async (px: number, py: number) => {
+    let changed = false;
+    const removedStrokes: Stroke[] = [];
+    const addedStrokes: Stroke[] = [];
+
+    for (const s of strokes) {
+      if (erasedInDragRef.current.has(s.id)) continue;
+      if (hitTestStroke(s.points, px, py, 14)) {
+        erasedInDragRef.current.add(s.id);
+        if (eraserMode === "whole" || s.points.length <= 4) {
+          removedStrokes.push(s);
+          if (onStrokeRemoved) {
+            onStrokeRemoved(s.id);
+            deleteStroke(s.id).catch(() => {});
+          } else {
+            await deleteStroke(s.id);
+          }
+          changed = true;
+        } else {
+          const slices = splitStrokeAtEraser(s.points, px, py, 18);
+          removedStrokes.push(s);
+          if (onStrokeRemoved) {
+            onStrokeRemoved(s.id);
+            deleteStroke(s.id).catch(() => {});
+          } else {
+            await deleteStroke(s.id);
+          }
+          for (const slicePts of slices) {
+            const sub: Stroke = {
+              ...s,
+              id: uuid(),
+              points: slicePts,
+              bbox: computeStrokeBbox(slicePts),
+              updatedAt: new Date().toISOString(),
+            };
+            addedStrokes.push(sub);
+            if (onStrokeAdded) {
+              onStrokeAdded(sub);
+              saveStroke(sub).catch(() => {});
+            } else {
+              await saveStroke(sub);
+            }
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      onRegisterUndo({
+        undo: async () => {
+          for (const a of addedStrokes) {
+            onStrokeRemoved?.(a.id);
+            await deleteStroke(a.id);
+          }
+          for (const r of removedStrokes) {
+            onStrokeAdded?.(r);
+            await saveStroke(r);
+          }
+          if (!onStrokeAdded || !onStrokeRemoved) onDataChange();
+        },
+        redo: async () => {
+          for (const r of removedStrokes) {
+            onStrokeRemoved?.(r.id);
+            await deleteStroke(r.id);
+          }
+          for (const a of addedStrokes) {
+            onStrokeAdded?.(a);
+            await saveStroke(a);
+          }
+          if (!onStrokeAdded || !onStrokeRemoved) onDataChange();
+        },
+      });
+      if (!onStrokeRemoved) onDataChange();
+    }
+  };
+
+  const commitInkStroke = (pts: RawStrokePoint[]) => {
+    if (pts.length === 0) return;
+    const decimated = decimateStrokePoints(pts, 1.0);
+    const now = new Date().toISOString();
+    const stroke: Stroke = {
+      id: uuid(),
+      pageId: page.id,
+      toolType: activeTool as Stroke["toolType"],
+      colorHex,
+      width: strokeWidth,
+      style: strokeStyle,
+      points: decimated,
+      bbox: computeStrokeBbox(decimated),
+      audioRecordingId: isRecording ? activeRecordingId : null,
+      audioTimestampMs:
+        isRecording && recordingStartPerfMs !== null
+          ? Math.round(performance.now() - recordingStartPerfMs)
+          : null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // Paint immediately onto saved ink layer before clearing active layer to eliminate flicker
+    const inkCanvas = inkCanvasRef.current;
+    if (inkCanvas) {
+      const ctx = inkCanvas.getContext("2d");
+      if (ctx) {
+        ctx.setTransform(renderDpr, 0, 0, renderDpr, 0, 0);
+        drawStyledStroke(
+          ctx,
+          stroke.points,
+          stroke.width,
+          stroke.colorHex,
+          stroke.style,
+          stroke.toolType,
+          stroke.toolType === "highlighter" ? 0.35 : 1
+        );
+      }
+    }
+
+    if (onStrokeAdded) {
+      onStrokeAdded(stroke);
+      saveStroke(stroke).catch(() => {});
+    } else {
+      saveStroke(stroke).then(() => onDataChange()).catch(() => {});
+    }
+
+    onRegisterUndo({
+      undo: async () => {
+        if (onStrokeRemoved) {
+          onStrokeRemoved(stroke.id);
+          deleteStroke(stroke.id).catch(() => {});
+        } else {
+          await deleteStroke(stroke.id);
+          onDataChange();
+        }
+      },
+      redo: async () => {
+        if (onStrokeAdded) {
+          onStrokeAdded(stroke);
+          saveStroke(stroke).catch(() => {});
+        } else {
+          await saveStroke(stroke);
+          onDataChange();
+        }
+      },
+    });
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.pointerType === "pen" && !applePencilOnly) {
       onPenDetected?.();
     }
+
+    // Palm rejection: ignore touch strokes while Apple Pencil / Stylus-only mode is on
     if (applePencilOnly && e.pointerType === "touch" && activeTool !== "hand") {
-      // Palm rejection: ignore palm/finger touch when Apple Pencil mode is active
       return;
     }
-    // Never let a stray touch interrupt an active Apple Pencil stroke
+
+    // Never let a stray touch interrupt or steal an active stylus stroke
     if (drawingRef.current && activePointerTypeRef.current === "pen" && e.pointerType !== "pen") {
       return;
     }
-    // Stylus (pen) strokes must NEVER be blocked by multi-touch palm suppression
+
+    // If a palm touched first and then the stylus lands, cancel the palm stroke and take over
+    if (
+      e.pointerType === "pen" &&
+      drawingRef.current &&
+      activePointerTypeRef.current !== "pen"
+    ) {
+      drawingRef.current = false;
+      currentPointsRef.current = [];
+      lassoPolyRef.current = [];
+      winCleanupRef.current?.();
+      winCleanupRef.current = null;
+    }
+
     if (suppressStrokeRef.current && e.pointerType !== "pen") {
       return;
     }
     if (e.pointerType === "pen") {
       suppressStrokeRef.current = false;
     }
-    activePointerIdRef.current = e.pointerId;
-    activePointerTypeRef.current = e.pointerType;
-    const pt = toCanvasCoords(e);
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    strokeRectRef.current = rect;
+    const pt = toCanvasCoords(e.clientX, e.clientY, e.pressure, e.tiltX, rect);
+
+    if (zoomBoxRegion && onSelectZoomBoxPoint && activeTool === "hand") {
+      onSelectZoomBoxPoint(pt.x, pt.y);
+      return;
+    }
 
     if (activeTool === "hand") {
-      // Tap-to-jump audio if user taps near a timestamped stroke
       for (let i = strokes.length - 1; i >= 0; i--) {
         const s = strokes[i];
         if (
@@ -457,9 +884,10 @@ export function PageCanvas({
         createdAt: now,
         updatedAt: now,
       };
-      await saveTextBox(tb);
-      setEditingTextId(tb.id);
-      onDataChange();
+      saveTextBox(tb).then(() => {
+        setEditingTextId(tb.id);
+        onDataChange();
+      });
       return;
     }
 
@@ -477,28 +905,37 @@ export function PageCanvas({
         createdAt: now,
         updatedAt: now,
       };
-      await saveTapeMask(tape);
-      onDataChange();
+      saveTapeMask(tape).then(() => onDataChange());
       return;
     }
+
+    activePointerIdRef.current = e.pointerId;
+    activePointerTypeRef.current = e.pointerType;
+    drawingRef.current = true;
+    erasedInDragRef.current.clear();
 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
       // Some iOS WebKit stylus/synthetic events throw NotFoundError on setPointerCapture
     }
-    drawingRef.current = true;
+
+    winCleanupRef.current?.();
     const capturedPointerId = e.pointerId;
     const onWinUp = (we: PointerEvent) => {
       if (we.pointerId !== capturedPointerId) return;
-      window.removeEventListener("pointerup", onWinUp);
-      window.removeEventListener("pointercancel", onWinUp);
+      winCleanupRef.current?.();
+      winCleanupRef.current = null;
       if (drawingRef.current && activePointerIdRef.current === capturedPointerId) {
-        handlePointerUp({ pointerId: capturedPointerId, pointerType: we.pointerType } as React.PointerEvent<HTMLCanvasElement>);
+        finishPointer(capturedPointerId, we.pointerType, we.type === "pointercancel");
       }
     };
     window.addEventListener("pointerup", onWinUp);
     window.addEventListener("pointercancel", onWinUp);
+    winCleanupRef.current = () => {
+      window.removeEventListener("pointerup", onWinUp);
+      window.removeEventListener("pointercancel", onWinUp);
+    };
 
     if (activeTool === "lasso") {
       const selBox = getSelectionBbox();
@@ -521,8 +958,6 @@ export function PageCanvas({
             scaleX: 1,
             scaleY: 1,
           };
-          e.currentTarget.setPointerCapture(e.pointerId);
-          drawingRef.current = true;
           redrawInk();
           return;
         }
@@ -530,61 +965,56 @@ export function PageCanvas({
           draggingSelectionRef.current = true;
           dragStartRef.current = { x: pt.x, y: pt.y };
           dragDeltaRef.current = { dx: 0, dy: 0 };
-          e.currentTarget.setPointerCapture(e.pointerId);
-          drawingRef.current = true;
           redrawInk();
           return;
         }
       }
       onSelectStrokes(new Set(), page.id);
       lassoPolyRef.current = [{ x: pt.x, y: pt.y }];
-      redrawInk();
+      scheduleActiveRedraw();
       return;
     }
 
     if (activeTool === "laser") {
       laserPointsRef.current.push({ x: pt.x, y: pt.y, t: performance.now() });
-      redrawInk();
+      scheduleActiveRedraw();
       return;
     }
 
     if (activeTool === "eraser") {
-      await eraseAt(pt.x, pt.y);
+      eraseAt(pt.x, pt.y);
       return;
     }
 
     currentPointsRef.current = [pt];
-    redrawInk();
+    scheduleActiveRedraw();
   };
 
-  const eraseAt = async (px: number, py: number) => {
-    let changed = false;
-    for (const s of strokes) {
-      if (hitTestStroke(s.points, px, py, 14)) {
-        if (eraserMode === "whole" || s.points.length <= 4) {
-          await deleteStroke(s.id);
-          changed = true;
-        } else {
-          // Partial erase: remove points within radius 18
-          const remaining = s.points.filter((p) => Math.hypot(p.x - px, p.y - py) > 18);
-          if (remaining.length < 2) {
-            await deleteStroke(s.id);
-          } else {
-            await saveStroke({
-              ...s,
-              points: remaining,
-              bbox: computeStrokeBbox(remaining),
-              updatedAt: new Date().toISOString(),
-            });
-          }
-          changed = true;
-        }
-      }
+  const resetShapeSnapTimer = () => {
+    if (shapeSnapTimerRef.current) {
+      clearTimeout(shapeSnapTimerRef.current);
+      shapeSnapTimerRef.current = null;
     }
-    if (changed) onDataChange();
+    if (!shapeSnapEnabled) return;
+    if (
+      activeTool !== "pen" &&
+      activeTool !== "calligraphy" &&
+      activeTool !== "pencil" &&
+      activeTool !== "highlighter"
+    ) {
+      return;
+    }
+    shapeSnapTimerRef.current = setTimeout(() => {
+      if (!drawingRef.current || currentPointsRef.current.length < 4) return;
+      const snapped = detectAndSnapShape(currentPointsRef.current);
+      if (snapped) {
+        currentPointsRef.current = snapped;
+        redrawActiveLayer();
+      }
+    }, 420);
   };
 
-  const handlePointerMove = async (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (suppressStrokeRef.current && e.pointerType !== "pen") return;
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
 
@@ -593,21 +1023,18 @@ export function PageCanvas({
       typeof nativeEvt.getCoalescedEvents === "function"
         ? nativeEvt.getCoalescedEvents()
         : null;
-    const coalesced =
-      rawCoalesced && rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
+    const coalesced = rawCoalesced && rawCoalesced.length > 0 ? rawCoalesced : [nativeEvt];
 
-    const rect = e.currentTarget.getBoundingClientRect();
-    const scaleX = page.width / rect.width;
-    const scaleY = page.height / rect.height;
+    const rect = strokeRectRef.current ?? e.currentTarget.getBoundingClientRect();
 
     if (activeTool === "eraser") {
-      const pt = toCanvasCoords(e);
-      await eraseAt(pt.x, pt.y);
+      const pt = toCanvasCoords(e.clientX, e.clientY, e.pressure, e.tiltX, rect);
+      eraseAt(pt.x, pt.y);
       return;
     }
 
     if (activeTool === "lasso") {
-      const pt = toCanvasCoords(e);
+      const pt = toCanvasCoords(e.clientX, e.clientY, e.pressure, e.tiltX, rect);
       if (resizingSelectionRef.current) {
         const r = resizingSelectionRef.current;
         const newW = Math.max(16, Math.abs(pt.x - r.anchorX));
@@ -626,33 +1053,51 @@ export function PageCanvas({
         return;
       }
       lassoPolyRef.current.push({ x: pt.x, y: pt.y });
-      redrawActiveLayer();
+      scheduleActiveRedraw();
       return;
     }
 
     if (activeTool === "laser") {
-      const pt = toCanvasCoords(e);
+      const pt = toCanvasCoords(e.clientX, e.clientY, e.pressure, e.tiltX, rect);
       laserPointsRef.current.push({ x: pt.x, y: pt.y, t: performance.now() });
-      redrawActiveLayer();
+      scheduleActiveRedraw();
       return;
     }
 
     for (const ce of coalesced) {
-      currentPointsRef.current.push({
-        x: (ce.clientX - rect.left) * scaleX,
-        y: (ce.clientY - rect.top) * scaleY,
-        pressure: ce.pressure && ce.pressure > 0 ? ce.pressure : 0.5,
-        tiltX: ce.tiltX || 0,
-      });
+      // Guard against occasional synthetic WebKit coalesced events at (0, 0)
+      if (ce.clientX === 0 && ce.clientY === 0 && currentPointsRef.current.length > 0) {
+        continue;
+      }
+      currentPointsRef.current.push(
+        toCanvasCoords(ce.clientX, ce.clientY, ce.pressure, ce.tiltX, rect)
+      );
     }
-    redrawActiveLayer();
+    resetShapeSnapTimer();
+    scheduleActiveRedraw();
   };
 
-  const handlePointerUp = async (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (activePointerIdRef.current !== e.pointerId) return;
+  const finishPointer = async (
+    pointerId: number,
+    pointerType: string,
+    isCancel: boolean
+  ) => {
+    if (activePointerIdRef.current !== pointerId) return;
     activePointerIdRef.current = null;
     activePointerTypeRef.current = null;
-    if (suppressStrokeRef.current && e.pointerType !== "pen") {
+    strokeRectRef.current = null;
+    erasedInDragRef.current.clear();
+
+    if (shapeSnapTimerRef.current) {
+      clearTimeout(shapeSnapTimerRef.current);
+      shapeSnapTimerRef.current = null;
+    }
+    if (winCleanupRef.current) {
+      winCleanupRef.current();
+      winCleanupRef.current = null;
+    }
+
+    if (suppressStrokeRef.current && pointerType !== "pen") {
       drawingRef.current = false;
       currentPointsRef.current = [];
       lassoPolyRef.current = [];
@@ -662,8 +1107,16 @@ export function PageCanvas({
       redrawActiveLayer();
       return;
     }
+
     if (!drawingRef.current) return;
     drawingRef.current = false;
+
+    if (activeTool === "eraser") {
+      if (autoDeselectEraser) {
+        onAutoDeselectEraser?.();
+      }
+      return;
+    }
 
     if (activeTool === "lasso") {
       if (resizingSelectionRef.current) {
@@ -671,19 +1124,33 @@ export function PageCanvas({
         resizingSelectionRef.current = null;
         if (Math.abs(r.scaleX - 1) > 0.02) {
           const selected = strokes.filter((s) => selectedStrokeIds.has(s.id));
+          const before = selected.map((s) => ({ ...s }));
+          const after: Stroke[] = [];
           for (const s of selected) {
             const scaled = s.points.map((p) => ({
               ...p,
               x: r.anchorX + (p.x - r.anchorX) * r.scaleX,
               y: r.anchorY + (p.y - r.anchorY) * r.scaleY,
             }));
-            await saveStroke({
+            const nextStroke: Stroke = {
               ...s,
               points: scaled,
               bbox: computeStrokeBbox(scaled),
               updatedAt: new Date().toISOString(),
-            });
+            };
+            after.push(nextStroke);
+            await saveStroke(nextStroke);
           }
+          onRegisterUndo({
+            undo: async () => {
+              for (const b of before) await saveStroke(b);
+              onDataChange();
+            },
+            redo: async () => {
+              for (const a of after) await saveStroke(a);
+              onDataChange();
+            },
+          });
           onDataChange();
         } else {
           redrawInk();
@@ -696,15 +1163,29 @@ export function PageCanvas({
         dragDeltaRef.current = { dx: 0, dy: 0 };
         if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
           const selected = strokes.filter((s) => selectedStrokeIds.has(s.id));
+          const before = selected.map((s) => ({ ...s }));
+          const after: Stroke[] = [];
           for (const s of selected) {
             const moved = s.points.map((p) => ({ ...p, x: p.x + dx, y: p.y + dy }));
-            await saveStroke({
+            const nextStroke: Stroke = {
               ...s,
               points: moved,
               bbox: computeStrokeBbox(moved),
               updatedAt: new Date().toISOString(),
-            });
+            };
+            after.push(nextStroke);
+            await saveStroke(nextStroke);
           }
+          onRegisterUndo({
+            undo: async () => {
+              for (const b of before) await saveStroke(b);
+              onDataChange();
+            },
+            redo: async () => {
+              for (const a of after) await saveStroke(a);
+              onDataChange();
+            },
+          });
           onDataChange();
         } else {
           redrawInk();
@@ -737,55 +1218,16 @@ export function PageCanvas({
     ) {
       const pts = currentPointsRef.current;
       currentPointsRef.current = [];
-      if (pts.length === 0) return;
-
-      const now = new Date().toISOString();
-      const stroke: Stroke = {
-        id: uuid(),
-        pageId: page.id,
-        toolType: activeTool,
-        colorHex,
-        width: strokeWidth,
-        style: "solid",
-        points: pts,
-        bbox: computeStrokeBbox(pts),
-        audioRecordingId: isRecording ? activeRecordingId : null,
-        audioTimestampMs:
-          isRecording && recordingStartPerfMs !== null
-            ? Math.round(performance.now() - recordingStartPerfMs)
-            : null,
-        createdAt: now,
-        updatedAt: now,
-      };
-      if (onStrokeAdded) {
-        onStrokeAdded(stroke);
-        saveStroke(stroke).catch(() => {});
-      } else {
-        await saveStroke(stroke);
-        onDataChange();
+      // Even if pointercancel fires on iOS WebKit for a stylus stroke, commit collected points
+      if (pts.length > 0 && (!isCancel || pointerType === "pen")) {
+        commitInkStroke(pts);
       }
-      onRegisterUndo({
-        undo: async () => {
-          if (onStrokeRemoved) {
-            onStrokeRemoved(stroke.id);
-            deleteStroke(stroke.id).catch(() => {});
-          } else {
-            await deleteStroke(stroke.id);
-            onDataChange();
-          }
-        },
-        redo: async () => {
-          if (onStrokeAdded) {
-            onStrokeAdded(stroke);
-            saveStroke(stroke).catch(() => {});
-          } else {
-            await saveStroke(stroke);
-            onDataChange();
-          }
-        },
-      });
       redrawActiveLayer();
     }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    finishPointer(e.pointerId, e.pointerType, e.type === "pointercancel");
   };
 
   const patternBackground = (): React.CSSProperties => {
@@ -814,65 +1256,16 @@ export function PageCanvas({
     return { backgroundColor: page.paperColorHex };
   };
 
+  const overlayDisabled = DRAWING_TOOLS.has(activeTool);
+  const allowScrollTouchAction =
+    activeTool === "hand" || (applePencilOnly && oneFingerScrollWithStylus);
+
   return (
     <div
-      onTouchStart={(e) => {
-        // Count only direct finger/palm touches (exclude Apple Pencil / stylus touches)
-        const directTouches = Array.from(e.touches).filter(
-          (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
-        );
-        activeTouchCountRef.current = directTouches.length;
-        if (directTouches.length >= 2 && activePointerTypeRef.current !== "pen") {
-          suppressStrokeRef.current = true;
-          drawingRef.current = false;
-          currentPointsRef.current = [];
-          lassoPolyRef.current = [];
-          redrawActiveLayer();
-          const t = directTouches[0];
-          const prev = touchGestureRef.current;
-          touchGestureRef.current = {
-            maxTouches: Math.max(prev?.maxTouches ?? 0, directTouches.length),
-            startTime: prev?.startTime ?? performance.now(),
-            moved: prev?.moved ?? false,
-            startX: prev?.startX ?? t.clientX,
-            startY: prev?.startY ?? t.clientY,
-          };
-        }
-      }}
-      onTouchMove={(e) => {
-        const g = touchGestureRef.current;
-        if (!g || e.touches.length === 0) return;
-        const t = e.touches[0];
-        if (Math.hypot(t.clientX - g.startX, t.clientY - g.startY) > 16) {
-          g.moved = true;
-        }
-      }}
-      onTouchEnd={(e) => {
-        const directTouches = Array.from(e.touches).filter(
-          (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
-        );
-        activeTouchCountRef.current = directTouches.length;
-        if (directTouches.length === 0) {
-          suppressStrokeRef.current = false;
-        }
-        const g = touchGestureRef.current;
-        if (!g) return;
-        if (directTouches.length === 0) {
-          touchGestureRef.current = null;
-          const elapsed = performance.now() - g.startTime;
-          if (!g.moved && elapsed < 350) {
-            if (g.maxTouches === 2) {
-              e.preventDefault();
-              onTwoFingerTap?.();
-            } else if (g.maxTouches === 3) {
-              e.preventDefault();
-              onThreeFingerTap?.();
-            }
-          }
-        }
-      }}
-      className="canvas-no-select relative mx-auto w-full max-w-[816px] overflow-hidden rounded-sm border border-border shadow-card"
+      ref={containerRef}
+      className="canvas-no-select relative mx-auto w-full overflow-hidden rounded-sm border border-border shadow-card"
       style={{
+        maxWidth: `${Math.round(page.width * zoomScale)}px`,
         aspectRatio: `${page.width} / ${page.height}`,
         transform: page.rotation ? `rotate(${page.rotation}deg)` : undefined,
         ...patternBackground(),
@@ -897,33 +1290,54 @@ export function PageCanvas({
       {/* Saved Ink Layer */}
       <canvas
         ref={inkCanvasRef}
-        width={page.width}
-        height={page.height}
+        width={Math.round(page.width * renderDpr)}
+        height={Math.round(page.height * renderDpr)}
         className="pointer-events-none absolute inset-0 h-full w-full"
       />
 
-      {/* Active Stroke / Lasso / Laser Layer (O(1) per frame) */}
+      {/* Active Stroke / Lasso / Laser Layer (O(1) rAF batched) */}
       <canvas
         ref={activeCanvasRef}
-        width={page.width}
-        height={page.height}
-        onTouchStart={(e) => {
-          const hasStylus = Array.from(e.touches).some(
-            (t) => (t as Touch & { touchType?: string }).touchType === "stylus"
-          );
-          if (hasStylus) {
-            e.preventDefault();
-          }
-        }}
+        width={Math.round(page.width * renderDpr)}
+        height={Math.round(page.height * renderDpr)}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        style={{
+          touchAction: allowScrollTouchAction ? "pan-x pan-y" : "none",
+        }}
         className={[
-          "absolute inset-0 h-full w-full touch-none",
+          "absolute inset-0 h-full w-full",
           activeTool === "hand" ? "cursor-grab" : "cursor-crosshair",
         ].join(" ")}
       />
+
+      {/* Zoom View target frame indicator */}
+      {zoomBoxRegion && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: `${(zoomBoxRegion.x / page.width) * 100}%`,
+            top: `${(zoomBoxRegion.y / page.height) * 100}%`,
+            width: `${(zoomBoxRegion.w / page.width) * 100}%`,
+            height: `${(zoomBoxRegion.h / page.height) * 100}%`,
+          }}
+          className="pointer-events-none absolute z-20 rounded-sm border-2 border-accent bg-accent-soft/20"
+        />
+      )}
+
+      {/* Interactive Ruler Overlay */}
+      {ruler && onRulerChange && onCloseRuler && (
+        <RulerOverlay
+          ruler={ruler}
+          pageWidth={page.width}
+          pageHeight={page.height}
+          units={rulerUnits}
+          onChange={onRulerChange}
+          onClose={onCloseRuler}
+        />
+      )}
 
       {/* TextBoxes Layer */}
       {textBoxes.map((tb) => {
@@ -936,7 +1350,10 @@ export function PageCanvas({
               top: `${(tb.y / page.height) * 100}%`,
               width: `${(tb.width / page.width) * 100}%`,
             }}
-            className="absolute z-10 group"
+            className={[
+              "absolute z-10 group",
+              overlayDisabled && !isEditing ? "pointer-events-none" : "",
+            ].join(" ")}
           >
             {isEditing ? (
               <div className="rounded-sm border border-accent bg-bg/95 p-1.5 shadow-pop space-y-1.5">
@@ -1078,112 +1495,129 @@ export function PageCanvas({
         );
       })}
 
-      {/* Media Objects Layer (Images, Sticky Notes, Stickers, Math SVG) */}
+      {/* Media Objects Layer (Images, Sticky Notes, Stickers, Math SVG, Web Clips) */}
       {mediaObjects.map((m) => {
         const isDragging = draggingMedia?.id === m.id;
         const curX = isDragging ? m.x + draggingMedia.dx : m.x;
         const curY = isDragging ? m.y + draggingMedia.dy : m.y;
         return (
-        <div
-          key={m.id}
-          onPointerDown={(e) => {
-            if (activeTool !== "hand") return;
-            e.stopPropagation();
-            e.currentTarget.setPointerCapture(e.pointerId);
-            setDraggingMedia({
-              id: m.id,
-              startClientX: e.clientX,
-              startClientY: e.clientY,
-              origX: m.x,
-              origY: m.y,
-              dx: 0,
-              dy: 0,
-            });
-          }}
-          onPointerMove={(e) => {
-            if (!isDragging || !inkCanvasRef.current) return;
-            const rect = inkCanvasRef.current.getBoundingClientRect();
-            const scaleX = page.width / rect.width;
-            const scaleY = page.height / rect.height;
-            setDraggingMedia((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    dx: (e.clientX - prev.startClientX) * scaleX,
-                    dy: (e.clientY - prev.startClientY) * scaleY,
-                  }
-                : null
-            );
-          }}
-          onPointerUp={async () => {
-            if (!isDragging) return;
-            const finalX = Math.max(0, Math.min(page.width - m.width, curX));
-            const finalY = Math.max(0, Math.min(page.height - m.height, curY));
-            setDraggingMedia(null);
-            if (Math.abs(finalX - m.x) > 0.5 || Math.abs(finalY - m.y) > 0.5) {
-              await saveMediaObject({
-                ...m,
-                x: finalX,
-                y: finalY,
-                updatedAt: new Date().toISOString(),
-              });
-              onDataChange();
-            }
-          }}
-          style={{
-            left: `${(curX / page.width) * 100}%`,
-            top: `${(curY / page.height) * 100}%`,
-            width: `${(m.width / page.width) * 100}%`,
-          }}
-          className={[
-            "absolute z-10 group touch-none",
-            activeTool === "hand" ? "cursor-move hover:ring-2 hover:ring-accent/60 rounded-sm" : "",
-          ].join(" ")}
-        >
-          {m.type === "sticky_note" ? (
-            <div className="rounded-sm border border-warning/40 bg-warning/15 p-2.5 shadow-card">
-              <textarea
-                defaultValue={m.metadata.text || "Sticky Note"}
-                rows={3}
-                onBlur={async (e) => {
-                  await saveMediaObject({
-                    ...m,
-                    metadata: { ...m.metadata, text: e.target.value },
-                    updatedAt: new Date().toISOString(),
-                  });
-                }}
-                className="w-full resize-none bg-transparent text-xs text-text focus:outline-none"
-              />
-            </div>
-          ) : m.type === "sticker" ? (
-            <div className="select-none text-3xl text-center">{m.metadata.emoji || "⭐"}</div>
-          ) : m.type === "math_svg" ? (
-            <div className="rounded-sm border border-accent/40 bg-accent-soft px-3 py-1.5 font-mono text-sm text-accent">
-              {m.metadata.formula || "f(x) = x²"}
-            </div>
-          ) : m.dataUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={m.dataUrl}
-              alt="Inserted media"
-              draggable={false}
-              className="w-full rounded-sm shadow-card select-none"
-            />
-          ) : null}
-
-          <button
-            type="button"
-            aria-label="Remove media"
-            onClick={async (e) => {
+          <div
+            key={m.id}
+            onPointerDown={(e) => {
+              if (activeTool !== "hand") return;
               e.stopPropagation();
-              await deleteMediaObject(m.id);
-              onDataChange();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // ignore
+              }
+              setDraggingMedia({
+                id: m.id,
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                origX: m.x,
+                origY: m.y,
+                dx: 0,
+                dy: 0,
+              });
             }}
-            className="absolute -right-2 -top-2 hidden group-hover:flex h-5 w-5 items-center justify-center rounded-full bg-danger text-on-danger"
+            onPointerMove={(e) => {
+              if (!isDragging || !inkCanvasRef.current) return;
+              const rect = inkCanvasRef.current.getBoundingClientRect();
+              const scaleX = page.width / rect.width;
+              const scaleY = page.height / rect.height;
+              setDraggingMedia((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      dx: (e.clientX - prev.startClientX) * scaleX,
+                      dy: (e.clientY - prev.startClientY) * scaleY,
+                    }
+                  : null
+              );
+            }}
+            onPointerUp={async () => {
+              if (!isDragging) return;
+              const finalX = Math.max(0, Math.min(page.width - m.width, curX));
+              const finalY = Math.max(0, Math.min(page.height - m.height, curY));
+              setDraggingMedia(null);
+              if (Math.abs(finalX - m.x) > 0.5 || Math.abs(finalY - m.y) > 0.5) {
+                await saveMediaObject({
+                  ...m,
+                  x: finalX,
+                  y: finalY,
+                  updatedAt: new Date().toISOString(),
+                });
+                onDataChange();
+              }
+            }}
+            style={{
+              left: `${(curX / page.width) * 100}%`,
+              top: `${(curY / page.height) * 100}%`,
+              width: `${(m.width / page.width) * 100}%`,
+            }}
+            className={[
+              "absolute z-10 group touch-none",
+              overlayDisabled ? "pointer-events-none" : "",
+              activeTool === "hand" ? "cursor-move hover:ring-2 hover:ring-accent/60 rounded-sm" : "",
+            ].join(" ")}
           >
-            <Trash2 className="h-3 w-3" />
-          </button>
-        </div>
+            {m.type === "sticky_note" ? (
+              <div className="rounded-sm border border-warning/40 bg-warning/15 p-2.5 shadow-card">
+                <textarea
+                  defaultValue={m.metadata.text || "Sticky Note"}
+                  rows={3}
+                  onBlur={async (e) => {
+                    await saveMediaObject({
+                      ...m,
+                      metadata: { ...m.metadata, text: e.target.value },
+                      updatedAt: new Date().toISOString(),
+                    });
+                  }}
+                  className="w-full resize-none bg-transparent text-xs text-text focus:outline-none"
+                />
+              </div>
+            ) : m.type === "sticker" ? (
+              <div className="select-none text-3xl text-center">{m.metadata.emoji || "⭐"}</div>
+            ) : m.type === "math_svg" ? (
+              <div className="rounded-sm border border-accent/40 bg-accent-soft px-3 py-1.5 font-mono text-sm text-accent">
+                {m.metadata.formula || "f(x) = x²"}
+              </div>
+            ) : m.type === "web_clip" ? (
+              <a
+                href={m.metadata.url || "#"}
+                target="_blank"
+                rel="noreferrer"
+                className="block rounded-md border border-border bg-surface-elevated p-2.5 shadow-card hover:border-accent"
+              >
+                <p className="text-xs font-semibold text-accent truncate">
+                  {m.metadata.title || "Web Clip"}
+                </p>
+                <p className="text-[11px] text-text-muted truncate">{m.metadata.url}</p>
+              </a>
+            ) : m.dataUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={m.dataUrl}
+                alt="Inserted media"
+                draggable={false}
+                className="w-full rounded-sm shadow-card select-none"
+              />
+            ) : null}
+
+            <button
+              type="button"
+              aria-label="Remove media"
+              onClick={async (e) => {
+                e.stopPropagation();
+                await deleteMediaObject(m.id);
+                onDataChange();
+              }}
+              className="absolute -right-2 -top-2 hidden group-hover:flex h-5 w-5 items-center justify-center rounded-full bg-danger text-on-danger"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
         );
       })}
 
@@ -1211,6 +1645,7 @@ export function PageCanvas({
           aria-label={t.isRevealed ? "Hide tape mask" : "Reveal tape mask"}
           className={[
             "absolute z-20 cursor-pointer rounded-sm border transition-opacity",
+            overlayDisabled ? "pointer-events-none" : "",
             t.isRevealed
               ? "border-dashed border-warning opacity-40"
               : "border-warning shadow-card opacity-95",

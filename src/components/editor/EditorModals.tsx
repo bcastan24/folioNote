@@ -9,6 +9,7 @@ import {
   Copy,
   Download,
   FilePlus,
+  Globe,
   Image as ImageIcon,
   RotateCw,
   Smile,
@@ -20,7 +21,7 @@ import { Button } from "@/components/ui/Button";
 import { ModalSheet } from "@/components/ui/ModalSheet";
 import { SearchInput } from "@/components/ui/SearchInput";
 import type { ExportFormat } from "@/lib/data/export";
-import type { MarginMode, Note, Page, PaperPattern } from "@/lib/data/types";
+import type { MarginMode, Note, Page, PaperPattern, PdfOutlineItem } from "@/lib/data/types";
 
 export function InsertMediaModal({
   open,
@@ -28,6 +29,7 @@ export function InsertMediaModal({
   onInsertImage,
   onInsertStickyNote,
   onInsertSticker,
+  onInsertWebClip,
   onImportPdf,
 }: {
   open: boolean;
@@ -35,6 +37,7 @@ export function InsertMediaModal({
   onInsertImage: (dataUrl: string) => void;
   onInsertStickyNote: () => void;
   onInsertSticker: (emoji: string) => void;
+  onInsertWebClip?: (url: string, title: string) => void;
   onImportPdf: (file: File, margin: MarginMode) => void;
 }) {
   const imgRef = useRef<HTMLInputElement>(null);
@@ -44,6 +47,9 @@ export function InsertMediaModal({
   const [scanDataUrl, setScanDataUrl] = useState<string | null>(null);
   const [crop, setCrop] = useState({ top: 5, right: 5, bottom: 5, left: 5 });
   const [scanningPdf, setScanningPdf] = useState(false);
+  const [webClipMode, setWebClipMode] = useState(false);
+  const [clipUrl, setClipUrl] = useState("");
+  const [clipTitle, setClipTitle] = useState("");
 
   const readAsDataUrl = (file: File, forScan = false) => {
     const reader = new FileReader();
@@ -137,7 +143,44 @@ export function InsertMediaModal({
           }}
         />
 
-        {scanDataUrl ? (
+        {webClipMode ? (
+          <div className="space-y-3">
+            <p className="text-xs font-medium text-text">Add Web Clip Card</p>
+            <input
+              type="url"
+              placeholder="https://example.com"
+              value={clipUrl}
+              onChange={(e) => setClipUrl(e.target.value)}
+              className="h-9 w-full rounded-md border border-border-input bg-bg px-3 text-xs text-text"
+            />
+            <input
+              type="text"
+              placeholder="Label (optional)"
+              value={clipTitle}
+              onChange={(e) => setClipTitle(e.target.value)}
+              className="h-9 w-full rounded-md border border-border-input bg-bg px-3 text-xs text-text"
+            />
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" size="sm" onClick={() => setWebClipMode(false)}>
+                Back
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  if (!clipUrl.trim()) return;
+                  onInsertWebClip?.(clipUrl.trim(), clipTitle.trim());
+                  setClipUrl("");
+                  setClipTitle("");
+                  setWebClipMode(false);
+                  onClose();
+                }}
+              >
+                Insert Clip
+              </Button>
+            </div>
+          </div>
+        ) : scanDataUrl ? (
           <div className="space-y-3">
             <p className="text-xs font-medium text-text">Adjust Document Crop Edges (%)</p>
             <div className="relative overflow-hidden rounded-sm border border-border bg-canvas-bg">
@@ -208,6 +251,16 @@ export function InsertMediaModal({
             <Smile className="h-4 w-4" />
             <span>Sticker</span>
           </Button>
+          {onInsertWebClip && (
+            <Button
+              variant="secondary"
+              className="col-span-2"
+              onClick={() => setWebClipMode(true)}
+            >
+              <Globe className="h-4 w-4" />
+              <span>Web Clip Link</span>
+            </Button>
+          )}
         </div>
 
         <div className="border-t border-border pt-3 space-y-2">
@@ -239,7 +292,9 @@ export function PageManagerModal({
   onClose,
   pages,
   activePageId,
+  pdfOutlines = [],
   onJumpToPage,
+  onJumpToPageNumber,
   onAddPage,
   onMovePage,
   onDuplicatePage,
@@ -251,7 +306,9 @@ export function PageManagerModal({
   onClose: () => void;
   pages: Page[];
   activePageId: string | null;
+  pdfOutlines?: PdfOutlineItem[];
   onJumpToPage: (pageId: string) => void;
+  onJumpToPageNumber?: (pageNumber: number) => void;
   onAddPage: () => void;
   onMovePage: (pageId: string, dir: -1 | 1) => void;
   onDuplicatePage: (page: Page) => void;
@@ -260,20 +317,43 @@ export function PageManagerModal({
   onDeletePage: (pageId: string) => void;
 }) {
   const [filter, setFilter] = useState("");
-  const filtered = pages.filter((p) =>
-    filter.trim() ? `page ${p.pageIndex + 1}`.includes(filter.toLowerCase()) : true
-  );
+  const [tab, setTab] = useState<"all" | "bookmarks" | "outline">("all");
+  const filtered = pages.filter((p) => {
+    if (tab === "bookmarks" && !p.isBookmarked) return false;
+    return filter.trim() ? `page ${p.pageIndex + 1}`.includes(filter.toLowerCase()) : true;
+  });
 
   return (
     <ModalSheet open={open} onClose={onClose} title={`Page Manager (${pages.length})`} size="lg">
       <div className="space-y-4">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex rounded-md border border-border bg-surface p-0.5 text-xs">
+            {(
+              [
+                { id: "all", label: "Pages" },
+                { id: "bookmarks", label: "Bookmarks" },
+                { id: "outline", label: `Outline (${pdfOutlines.length})` },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={[
+                  "rounded-sm px-2.5 py-1 font-medium",
+                  tab === t.id ? "bg-surface-elevated text-accent shadow-card" : "text-text-muted",
+                ].join(" ")}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
           <SearchInput
             value={filter}
             onChange={setFilter}
             placeholder="Filter pages (e.g. Page 2)..."
             size="sm"
-            className="flex-1"
+            className="flex-1 min-w-[140px]"
           />
           <Button variant="primary" size="sm" onClick={onAddPage}>
             <FilePlus className="h-4 w-4" />
@@ -281,87 +361,115 @@ export function PageManagerModal({
           </Button>
         </div>
 
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {filtered.map((p) => (
-            <div
-              key={p.id}
-              className={[
-                "rounded-md border p-2 transition-colors",
-                activePageId === p.id ? "border-accent bg-accent-soft/40" : "border-border bg-surface",
-              ].join(" ")}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  onJumpToPage(p.id);
-                  onClose();
-                }}
-                className="flex h-24 w-full items-center justify-center rounded-sm border border-border bg-bg text-xs font-medium text-text-muted"
-                style={{ backgroundColor: p.paperColorHex }}
+        {tab === "outline" ? (
+          pdfOutlines.length === 0 ? (
+            <p className="rounded-md border border-dashed border-border py-8 text-center text-xs text-text-muted">
+              No PDF table of contents found in this note.
+            </p>
+          ) : (
+            <div className="max-h-72 overflow-y-auto divide-y divide-border rounded-md border border-border">
+              {pdfOutlines.map((item, idx) => (
+                <button
+                  key={`${item.title}-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    onJumpToPageNumber?.(item.pageNumber);
+                    onClose();
+                  }}
+                  style={{ paddingLeft: `${12 + item.depth * 14}px` }}
+                  className="flex w-full items-center justify-between pr-3 py-2 text-left text-xs hover:bg-surface-hover"
+                >
+                  <span className="truncate font-medium text-text">{item.title}</span>
+                  <span className="ml-2 shrink-0 font-mono text-text-muted">
+                    p.{item.pageNumber}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )
+        ) : (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            {filtered.map((p) => (
+              <div
+                key={p.id}
+                className={[
+                  "rounded-md border p-2 transition-colors",
+                  activePageId === p.id ? "border-accent bg-accent-soft/40" : "border-border bg-surface",
+                ].join(" ")}
               >
-                Page {p.pageIndex + 1}
-              </button>
-              <div className="mt-2 flex items-center justify-between gap-1">
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    aria-label="Move up"
-                    onClick={() => onMovePage(p.id, -1)}
-                    className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Move down"
-                    onClick={() => onMovePage(p.id, 1)}
-                    className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Duplicate page"
-                    onClick={() => onDuplicatePage(p)}
-                    className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Rotate page"
-                    onClick={() => onRotatePage(p)}
-                    className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
-                  >
-                    <RotateCw className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    aria-label="Bookmark page"
-                    onClick={() => onToggleBookmark(p)}
-                    className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
-                  >
-                    <Bookmark
-                      className={`h-3.5 w-3.5 ${p.isBookmarked ? "fill-accent text-accent" : ""}`}
-                    />
-                  </button>
-                  {pages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onJumpToPage(p.id);
+                    onClose();
+                  }}
+                  className="flex h-24 w-full items-center justify-center rounded-sm border border-border bg-bg text-xs font-medium text-text-muted"
+                  style={{ backgroundColor: p.paperColorHex }}
+                >
+                  Page {p.pageIndex + 1}
+                </button>
+                <div className="mt-2 flex items-center justify-between gap-1">
+                  <div className="flex items-center gap-0.5">
                     <button
                       type="button"
-                      aria-label="Delete page"
-                      onClick={() => onDeletePage(p.id)}
-                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover hover:text-danger"
+                      aria-label="Move up"
+                      onClick={() => onMovePage(p.id, -1)}
+                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <ArrowUp className="h-3.5 w-3.5" />
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      aria-label="Move down"
+                      onClick={() => onMovePage(p.id, 1)}
+                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Duplicate page"
+                      onClick={() => onDuplicatePage(p)}
+                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Rotate page"
+                      onClick={() => onRotatePage(p)}
+                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-0.5">
+                    <button
+                      type="button"
+                      aria-label="Bookmark page"
+                      onClick={() => onToggleBookmark(p)}
+                      className="rounded-sm p-1 text-text-muted hover:bg-surface-hover"
+                    >
+                      <Bookmark
+                        className={`h-3.5 w-3.5 ${p.isBookmarked ? "fill-accent text-accent" : ""}`}
+                      />
+                    </button>
+                    {pages.length > 1 && (
+                      <button
+                        type="button"
+                        aria-label="Delete page"
+                        onClick={() => onDeletePage(p.id)}
+                        className="rounded-sm p-1 text-text-muted hover:bg-surface-hover hover:text-danger"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </ModalSheet>
   );
@@ -380,11 +488,17 @@ export function PaperTemplateModal({
   currentPattern: PaperPattern;
   currentColor: string;
   currentMargin: MarginMode;
-  onApply: (pattern: PaperPattern, colorHex: string, margin: MarginMode) => void;
+  onApply: (
+    pattern: PaperPattern,
+    colorHex: string,
+    margin: MarginMode,
+    applyAll?: boolean
+  ) => void;
 }) {
   const [pattern, setPattern] = useState<PaperPattern>(currentPattern);
   const [color, setColor] = useState(currentColor);
   const [margin, setMargin] = useState<MarginMode>(currentMargin);
+  const [applyAll, setApplyAll] = useState(false);
 
   const paperColors = ["#ffffff", "#fdfbf7", "#f3f4f6", "#fef9c3", "#1e293b"];
 
@@ -452,15 +566,24 @@ export function PaperTemplateModal({
           </div>
         </div>
 
+        <label className="flex items-center justify-between text-xs text-text cursor-pointer">
+          <span>Apply to all pages in this note</span>
+          <input
+            type="checkbox"
+            checked={applyAll}
+            onChange={(e) => setApplyAll(e.target.checked)}
+          />
+        </label>
+
         <Button
           variant="primary"
           className="w-full"
           onClick={() => {
-            onApply(pattern, color, margin);
+            onApply(pattern, color, margin, applyAll);
             onClose();
           }}
         >
-          Apply to Current Page
+          {applyAll ? "Apply to All Pages" : "Apply to Current Page"}
         </Button>
       </div>
     </ModalSheet>

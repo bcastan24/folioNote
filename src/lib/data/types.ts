@@ -15,6 +15,7 @@ export type ToolType =
 export type EraserMode = "whole" | "partial";
 export type PaperPattern = "blank" | "ruled" | "grid" | "dot";
 export type MarginMode = "standard" | "narrow";
+export type StrokeStyle = "solid" | "dashed" | "dotted";
 
 export interface Folder {
   id: string;
@@ -48,6 +49,7 @@ export interface Note {
   coverId: string;
   defaultTemplateId: string | null;
   isFavorite: boolean;
+  lastZoomScale?: number;
   deletedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -82,13 +84,27 @@ export interface Page {
   updatedAt: string;
 }
 
+export interface PdfOutlineItem {
+  title: string;
+  pageNumber: number;
+  depth: number;
+}
+
+export interface PdfOutlineRecord {
+  id: string;
+  noteId: string;
+  pdfAssetKey: string;
+  items: PdfOutlineItem[];
+  createdAt: string;
+}
+
 export interface Stroke {
   id: string;
   pageId: string;
   toolType: "pen" | "calligraphy" | "pencil" | "highlighter";
   colorHex: string;
   width: number;
-  style: "solid" | "dashed" | "dotted";
+  style: StrokeStyle;
   points: RawStrokePoint[];
   bbox: [number, number, number, number];
   audioRecordingId: string | null;
@@ -161,6 +177,10 @@ export interface AppSettings {
   defaultMarginMode: MarginMode;
   focusGestureEnabled: boolean;
   fingerDrawingEnabled: boolean;
+  pinchZoomEnabled: boolean;
+  oneFingerScrollWithStylus: boolean;
+  autoDeselectEraser: boolean;
+  rulerUnits: "metric" | "imperial";
   ocrLanguage: string;
   backupProvider: "none" | "local_archive";
   updatedAt: string;

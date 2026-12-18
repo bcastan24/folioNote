@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   Palette,
   PenLine,
+  Presentation,
   Redo2,
   Share2,
   Sigma,
@@ -27,6 +28,9 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { PALETTE_48, ToolboxBar } from "@/components/editor/ToolboxBar";
 import { AudioBar } from "@/components/editor/AudioBar";
 import { PageCanvas } from "@/components/editor/PageCanvas";
+import { ZoomControls } from "@/components/editor/ZoomControls";
+import { ZoomViewPane, type ZoomBoxRegion } from "@/components/editor/ZoomViewPane";
+import type { RulerState } from "@/components/editor/RulerOverlay";
 import {
   ExportModal,
   InsertMediaModal,
@@ -39,15 +43,18 @@ import {
   deletePage,
   deleteStroke,
   getNote,
+  getSettings,
   listAudioRecordings,
   listMediaObjects,
   listNotes,
   listPages,
+  listPdfOutlines,
   listStrokes,
   listTapeMasks,
   listTextBoxes,
   reorderPages,
   saveMediaObject,
+  saveSettings,
   saveStroke,
   saveTextBox,
   updateNote,
@@ -66,11 +73,14 @@ import type {
   Note,
   Page,
   PaperPattern,
+  PdfOutlineItem,
   Stroke,
+  StrokeStyle,
   TapeMask,
   TextBox,
   ToolType,
 } from "@/lib/data/types";
+import type { RawStrokePoint } from "@/lib/wasm/inkEngine";
 import { loadInkEngine } from "@/lib/wasm/inkEngine";
 
 interface PageBundle {
@@ -86,15 +96,42 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
   const [allNotes, setAllNotes] = useState<Note[]>([]);
   const [bundles, setBundles] = useState<PageBundle[]>([]);
   const [recordings, setRecordings] = useState<AudioRecording[]>([]);
+  const [pdfOutlines, setPdfOutlines] = useState<PdfOutlineItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [activePageId, setActivePageId] = useState<string | null>(null);
 
   const [activeTool, setActiveTool] = useState<ToolType>("pen");
+  const prevWritingToolRef = useRef<ToolType>("pen");
   const [colorHex, setColorHex] = useState("#14171c");
   const [strokeWidth, setStrokeWidth] = useState(4);
+  const [strokeStyle, setStrokeStyle] = useState<StrokeStyle>("solid");
+  const [shapeSnapEnabled, setShapeSnapEnabled] = useState(false);
   const [eraserMode, setEraserMode] = useState<EraserMode>("whole");
+  const [autoDeselectEraser, setAutoDeselectEraser] = useState(false);
   const [tapeWidth, setTapeWidth] = useState(180);
   const [focusMode, setFocusMode] = useState(false);
+  const [presentationMode, setPresentationMode] = useState(false);
   const [applePencilOnly, setApplePencilOnly] = useState(false);
+  const [oneFingerScrollWithStylus, setOneFingerScrollWithStylus] = useState(true);
+  const [pinchZoomEnabled, setPinchZoomEnabled] = useState(true);
+  const [focusGestureEnabled, setFocusGestureEnabled] = useState(true);
+  const [rulerUnits, setRulerUnits] = useState<"metric" | "imperial">("metric");
+
+  // Zoom & Zoom View state
+  const [zoomScale, setZoomScale] = useState(1);
+  const zoomScaleRef = useRef(1);
+  zoomScaleRef.current = zoomScale;
+  const scrollContainerRef = useRef<HTMLElement>(null);
+  const [zoomViewOpen, setZoomViewOpen] = useState(false);
+  const [zoomBoxRegion, setZoomBoxRegion] = useState<ZoomBoxRegion>({
+    x: 40,
+    y: 120,
+    w: 360,
+    h: 110,
+  });
+
+  // Ruler overlay
+  const [ruler, setRuler] = useState<RulerState | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [recordingStartPerfMs, setRecordingStartPerfMs] = useState<number | null>(null);
@@ -143,11 +180,13 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
       return;
     }
     await loadInkEngine();
-    const [n, notesList, pages, recs] = await Promise.all([
+    const [n, notesList, pages, recs, outlines, settings] = await Promise.all([
       getNote(noteId),
       listNotes(false),
       listPages(noteId),
       listAudioRecordings(noteId),
+      listPdfOutlines(noteId),
+      getSettings(),
     ]);
     if (!n) {
       setLoading(false);
@@ -166,6 +205,19 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
     setAllNotes(notesList);
     setBundles(loadedBundles);
     setRecordings(recs);
+    setPdfOutlines(outlines.flatMap((o) => o.items));
+    setApplePencilOnly(!settings.fingerDrawingEnabled);
+    setOneFingerScrollWithStylus(settings.oneFingerScrollWithStylus);
+    setPinchZoomEnabled(settings.pinchZoomEnabled);
+    setAutoDeselectEraser(settings.autoDeselectEraser);
+    setFocusGestureEnabled(settings.focusGestureEnabled);
+    setRulerUnits(settings.rulerUnits);
+    if (typeof n.lastZoomScale === "number" && n.lastZoomScale >= 0.5 && n.lastZoomScale <= 4) {
+      setZoomScale(n.lastZoomScale);
+    }
+    if (loadedBundles.length > 0) {
+      setActivePageId((prev) => prev ?? loadedBundles[0].page.id);
+    }
     if (recs.length > 0 && !activeRecordingId) {
       setActiveRecordingId(recs[0].id);
     }
@@ -175,6 +227,88 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  // Persist zoom scale per note (debounced)
+  const updateZoom = useCallback(
+    (nextZoom: number) => {
+      const clamped = Math.max(0.5, Math.min(4, +nextZoom.toFixed(2)));
+      setZoomScale(clamped);
+      if (note) {
+        updateNote(note.id, { lastZoomScale: clamped }).catch(() => {});
+      }
+    },
+    [note]
+  );
+
+  // Two-finger pinch-to-zoom & Ctrl/Cmd+Wheel zoom on canvas scroll container
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || !pinchZoomEnabled) return;
+
+    let pinchStartDist = 0;
+    let pinchStartScale = 1;
+    let isPinching = false;
+
+    const getTouchDist = (t0: Touch, t1: Touch) =>
+      Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+
+    const onTouchStart = (e: TouchEvent) => {
+      const direct = Array.from(e.touches).filter(
+        (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+      );
+      if (direct.length === 2) {
+        pinchStartDist = getTouchDist(direct[0], direct[1]);
+        pinchStartScale = zoomScaleRef.current;
+        isPinching = false;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const direct = Array.from(e.touches).filter(
+        (t) => (t as Touch & { touchType?: string }).touchType !== "stylus"
+      );
+      if (direct.length === 2 && pinchStartDist > 10) {
+        const dist = getTouchDist(direct[0], direct[1]);
+        if (Math.abs(dist - pinchStartDist) > 12) {
+          isPinching = true;
+        }
+        if (isPinching) {
+          e.preventDefault();
+          const ratio = dist / pinchStartDist;
+          const next = Math.max(0.5, Math.min(4, +(pinchStartScale * ratio).toFixed(2)));
+          setZoomScale(next);
+        }
+      }
+    };
+
+    const onTouchEnd = () => {
+      if (isPinching) {
+        isPinching = false;
+        if (note) {
+          updateNote(note.id, { lastZoomScale: zoomScaleRef.current }).catch(() => {});
+        }
+      }
+      pinchStartDist = 0;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.15 : -0.15;
+      updateZoom(zoomScaleRef.current + delta);
+    };
+
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [pinchZoomEnabled, note, updateZoom]);
 
   useEffect(() => {
     if (!splitNoteId) {
@@ -198,6 +332,16 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
       setSplitBundles(sb);
     })();
   }, [splitNoteId]);
+
+  const handleSelectTool = (tool: ToolType) => {
+    if (
+      tool !== "eraser" &&
+      ["pen", "calligraphy", "pencil", "highlighter"].includes(tool)
+    ) {
+      prevWritingToolRef.current = tool;
+    }
+    setActiveTool(tool);
+  };
 
   const handleUndo = async () => {
     const entry = undoStackRef.current.pop();
@@ -224,14 +368,38 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
     if (action === "delete") {
       for (const s of chosen) await deleteStroke(s.id);
       setSelectedStrokes({ pageId: "", ids: new Set() });
+      undoStackRef.current.push({
+        undo: async () => {
+          for (const s of chosen) await saveStroke(s);
+          await loadAll();
+        },
+        redo: async () => {
+          for (const s of chosen) await deleteStroke(s.id);
+          await loadAll();
+        },
+      });
       await loadAll();
       return;
     }
     if (action === "recolor") {
       const nextHex = overrideColorHex ?? colorHex;
+      const before = chosen.map((s) => ({ ...s }));
+      const after: Stroke[] = [];
       for (const s of chosen) {
-        await saveStroke({ ...s, colorHex: nextHex, updatedAt: new Date().toISOString() });
+        const nextS = { ...s, colorHex: nextHex, updatedAt: new Date().toISOString() };
+        after.push(nextS);
+        await saveStroke(nextS);
       }
+      undoStackRef.current.push({
+        undo: async () => {
+          for (const s of before) await saveStroke(s);
+          await loadAll();
+        },
+        redo: async () => {
+          for (const s of after) await saveStroke(s);
+          await loadAll();
+        },
+      });
       setRecolorOpen(false);
       setSelectedStrokes({ pageId: "", ids: new Set() });
       await loadAll();
@@ -239,19 +407,32 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
     }
     if (action === "duplicate") {
       const newIds = new Set<string>();
+      const created: Stroke[] = [];
       for (const s of chosen) {
         const newId = uuid();
         newIds.add(newId);
         const shifted = s.points.map((p) => ({ ...p, x: p.x + 28, y: p.y + 28 }));
-        await saveStroke({
+        const dup: Stroke = {
           ...s,
           id: newId,
           points: shifted,
           bbox: [s.bbox[0] + 28, s.bbox[1] + 28, s.bbox[2] + 28, s.bbox[3] + 28],
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
-        });
+        };
+        created.push(dup);
+        await saveStroke(dup);
       }
+      undoStackRef.current.push({
+        undo: async () => {
+          for (const c of created) await deleteStroke(c.id);
+          await loadAll();
+        },
+        redo: async () => {
+          for (const c of created) await saveStroke(c);
+          await loadAll();
+        },
+      });
       setSelectedStrokes({ pageId: targetBundle.page.id, ids: newIds });
       await loadAll();
       return;
@@ -335,11 +516,61 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
     );
   }
 
-  const firstPage = bundles[0]?.page;
+  const activeBundle = bundles.find((b) => b.page.id === activePageId) ?? bundles[0];
+  const activePage = activeBundle?.page;
+  const hideChrome = focusMode || presentationMode;
+
+  const fitToWidth = () => {
+    const el = scrollContainerRef.current;
+    if (!el || !activePage) {
+      updateZoom(1);
+      return;
+    }
+    const avail = Math.max(280, el.clientWidth - 32);
+    updateZoom(Math.min(2.5, Math.max(0.5, avail / activePage.width)));
+  };
+
+  const handleZoomViewCommit = async (
+    points: RawStrokePoint[],
+    bbox: [number, number, number, number]
+  ) => {
+    if (!activePage) return;
+    const tool: Stroke["toolType"] = ["pen", "calligraphy", "pencil", "highlighter"].includes(
+      activeTool
+    )
+      ? (activeTool as Stroke["toolType"])
+      : "pen";
+    const now = new Date().toISOString();
+    const stroke: Stroke = {
+      id: uuid(),
+      pageId: activePage.id,
+      toolType: tool,
+      colorHex,
+      width: strokeWidth,
+      style: strokeStyle,
+      points,
+      bbox,
+      audioRecordingId: isRecording ? activeRecordingId : null,
+      audioTimestampMs:
+        isRecording && recordingStartPerfMs !== null
+          ? Math.round(performance.now() - recordingStartPerfMs)
+          : null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setBundles((prev) =>
+      prev.map((bundle) =>
+        bundle.page.id === activePage.id
+          ? { ...bundle, strokes: [...bundle.strokes, stroke] }
+          : bundle
+      )
+    );
+    await saveStroke(stroke);
+  };
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-canvas-bg">
-      {!focusMode && (
+      {!hideChrome && (
         <header className="flex items-center justify-between gap-2 border-b border-border bg-bg px-3 pt-[env(safe-area-inset-top)] min-h-[calc(52px+env(safe-area-inset-top))] shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Link
@@ -369,14 +600,24 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
             <Button
               variant={applePencilOnly ? "primary" : "ghost"}
               size="sm"
-              onClick={() => setApplePencilOnly((p) => !p)}
+              onClick={() => {
+                const next = !applePencilOnly;
+                setApplePencilOnly(next);
+                saveSettings({ fingerDrawingEnabled: !next }).catch(() => {});
+              }}
               aria-pressed={applePencilOnly}
               aria-label="Apple Pencil palm rejection"
-              title={applePencilOnly ? "Palm Rejection ON (Apple Pencil only)" : "Palm Rejection OFF (Finger + Pencil)"}
+              title={
+                applePencilOnly
+                  ? "Palm Rejection ON (Stylus writes, 1-finger scrolls)"
+                  : "Palm Rejection OFF (Finger + Stylus write)"
+              }
               className="px-2 text-xs"
             >
               <PenLine className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{applePencilOnly ? "Pencil Only" : "Finger + Pen"}</span>
+              <span className="hidden sm:inline">
+                {applePencilOnly ? "Pencil Only" : "Finger + Pen"}
+              </span>
             </Button>
             <ThemeToggle />
             <Button
@@ -414,6 +655,18 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
             <Button
               variant="icon"
               size="sm"
+              onClick={() => {
+                setPresentationMode(true);
+                setActiveTool("laser");
+              }}
+              aria-label="Presentation mode"
+              title="Presentation mode"
+            >
+              <Presentation className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="icon"
+              size="sm"
               onClick={() => setFocusMode(true)}
               aria-label="Focus mode"
             >
@@ -423,7 +676,7 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
         </header>
       )}
 
-      {!focusMode && (
+      {!hideChrome && (
         <AudioBar
           noteId={note.id}
           recordings={recordings}
@@ -443,38 +696,76 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
         />
       )}
 
-      <div
-        className={[
-          "relative z-20 flex items-center justify-center bg-canvas-bg/80 backdrop-blur-sm",
-          focusMode ? "pt-[env(safe-area-inset-top)]" : "",
-        ].join(" ")}
-      >
-        <ToolboxBar
-          activeTool={activeTool}
-          onSelectTool={setActiveTool}
-          colorHex={colorHex}
-          onChangeColor={setColorHex}
-          strokeWidth={strokeWidth}
-          onChangeWidth={setStrokeWidth}
-          eraserMode={eraserMode}
-          onChangeEraserMode={setEraserMode}
-          tapeWidth={tapeWidth}
-          onChangeTapeWidth={setTapeWidth}
-          onOpenInsert={() => setInsertOpen(true)}
-          focusMode={focusMode}
-        />
-        {focusMode && (
+      {!presentationMode && (
+        <div
+          className={[
+            "relative z-20 flex items-center justify-center bg-canvas-bg/80 backdrop-blur-sm",
+            focusMode ? "pt-[env(safe-area-inset-top)]" : "",
+          ].join(" ")}
+        >
+          <ToolboxBar
+            activeTool={activeTool}
+            onSelectTool={handleSelectTool}
+            colorHex={colorHex}
+            onChangeColor={setColorHex}
+            strokeWidth={strokeWidth}
+            onChangeWidth={setStrokeWidth}
+            strokeStyle={strokeStyle}
+            onChangeStrokeStyle={setStrokeStyle}
+            shapeSnapEnabled={shapeSnapEnabled}
+            onToggleShapeSnap={() => setShapeSnapEnabled((p) => !p)}
+            eraserMode={eraserMode}
+            onChangeEraserMode={setEraserMode}
+            autoDeselectEraser={autoDeselectEraser}
+            onToggleAutoDeselectEraser={() => {
+              const next = !autoDeselectEraser;
+              setAutoDeselectEraser(next);
+              saveSettings({ autoDeselectEraser: next }).catch(() => {});
+            }}
+            tapeWidth={tapeWidth}
+            onChangeTapeWidth={setTapeWidth}
+            rulerOpen={ruler !== null}
+            onToggleRuler={() =>
+              setRuler((prev) =>
+                prev
+                  ? null
+                  : {
+                      rx: Math.round((activePage?.width ?? 816) / 2),
+                      ry: 240,
+                      angleDeg: 0,
+                    }
+              )
+            }
+            onOpenInsert={() => setInsertOpen(true)}
+            focusMode={focusMode}
+          />
+          {focusMode && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setFocusMode(false)}
+              aria-label="Exit focus mode"
+              className="ml-2"
+            >
+              <Minimize2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
+        </div>
+      )}
+
+      {presentationMode && (
+        <div className="fixed right-3 top-[max(0.75rem,env(safe-area-inset-top))] z-40">
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => setFocusMode(false)}
-            aria-label="Exit focus mode"
-            className="ml-2"
+            onClick={() => setPresentationMode(false)}
+            aria-label="Exit presentation mode"
           >
             <Minimize2 className="h-3.5 w-3.5" />
+            <span>Exit Present</span>
           </Button>
-        )}
-      </div>
+        </div>
+      )}
 
       {selectedStrokes.ids.size > 0 && (
         <div
@@ -552,65 +843,96 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
             : "grid-cols-1",
         ].join(" ")}
       >
-        <main className="overflow-y-auto p-3 sm:p-6 space-y-6">
-          {bundles.map((b) => (
-            <div key={b.page.id} id={`page-${b.page.id}`}>
-              <PageCanvas
-                page={b.page}
-                strokes={b.strokes}
-                textBoxes={b.textBoxes}
-                mediaObjects={b.mediaObjects}
-                tapeMasks={b.tapeMasks}
-                activeTool={activeTool}
-                colorHex={colorHex}
-                strokeWidth={strokeWidth}
-                eraserMode={eraserMode}
-                tapeWidth={tapeWidth}
-                isRecording={isRecording}
-                recordingStartPerfMs={recordingStartPerfMs}
-                activeRecordingId={activeRecordingId}
-                playbackMs={playbackMs}
-                selectedStrokeIds={
-                  selectedStrokes.pageId === b.page.id ? selectedStrokes.ids : new Set()
-                }
-                onSelectStrokes={(ids, pid) => setSelectedStrokes({ pageId: pid, ids })}
-                onJumpAudio={(recId, ts) => {
-                  setActiveRecordingId(recId);
-                  setJumpRequestMs(ts);
-                }}
-                onDataChange={loadAll}
-                onStrokeAdded={(stroke) => {
-                  setBundles((prev) =>
-                    prev.map((bundle) =>
-                      bundle.page.id === b.page.id
-                        ? { ...bundle, strokes: [...bundle.strokes, stroke] }
-                        : bundle
-                    )
-                  );
-                }}
-                onStrokeRemoved={(strokeId) => {
-                  setBundles((prev) =>
-                    prev.map((bundle) =>
-                      bundle.page.id === b.page.id
-                        ? {
-                            ...bundle,
-                            strokes: bundle.strokes.filter((s) => s.id !== strokeId),
-                          }
-                        : bundle
-                    )
-                  );
-                }}
-                onRegisterUndo={(entry) => {
-                  undoStackRef.current.push(entry);
-                  redoStackRef.current = [];
-                }}
-                onTwoFingerTap={handleUndo}
-                onThreeFingerTap={handleRedo}
-                applePencilOnly={applePencilOnly}
-              />
-            </div>
-          ))}
-          <div className="flex justify-center pb-8">
+        <main
+          ref={scrollContainerRef}
+          className="overflow-auto p-3 sm:p-6 space-y-6"
+        >
+          {bundles.map((b) => {
+            const isCurrentActive = b.page.id === activePage?.id;
+            return (
+              <div
+                key={b.page.id}
+                id={`page-${b.page.id}`}
+                onPointerDown={() => setActivePageId(b.page.id)}
+              >
+                <PageCanvas
+                  page={b.page}
+                  strokes={b.strokes}
+                  textBoxes={b.textBoxes}
+                  mediaObjects={b.mediaObjects}
+                  tapeMasks={b.tapeMasks}
+                  activeTool={activeTool}
+                  colorHex={colorHex}
+                  strokeWidth={strokeWidth}
+                  strokeStyle={strokeStyle}
+                  shapeSnapEnabled={shapeSnapEnabled}
+                  eraserMode={eraserMode}
+                  autoDeselectEraser={autoDeselectEraser}
+                  onAutoDeselectEraser={() => setActiveTool(prevWritingToolRef.current)}
+                  tapeWidth={tapeWidth}
+                  zoomScale={zoomScale}
+                  isRecording={isRecording}
+                  recordingStartPerfMs={recordingStartPerfMs}
+                  activeRecordingId={activeRecordingId}
+                  playbackMs={playbackMs}
+                  selectedStrokeIds={
+                    selectedStrokes.pageId === b.page.id ? selectedStrokes.ids : new Set()
+                  }
+                  onSelectStrokes={(ids, pid) => setSelectedStrokes({ pageId: pid, ids })}
+                  onJumpAudio={(recId, ts) => {
+                    setActiveRecordingId(recId);
+                    setJumpRequestMs(ts);
+                  }}
+                  onDataChange={loadAll}
+                  onStrokeAdded={(stroke) => {
+                    setBundles((prev) =>
+                      prev.map((bundle) =>
+                        bundle.page.id === b.page.id
+                          ? { ...bundle, strokes: [...bundle.strokes, stroke] }
+                          : bundle
+                      )
+                    );
+                  }}
+                  onStrokeRemoved={(strokeId) => {
+                    setBundles((prev) =>
+                      prev.map((bundle) =>
+                        bundle.page.id === b.page.id
+                          ? {
+                              ...bundle,
+                              strokes: bundle.strokes.filter((s) => s.id !== strokeId),
+                            }
+                          : bundle
+                      )
+                    );
+                  }}
+                  onRegisterUndo={(entry) => {
+                    undoStackRef.current.push(entry);
+                    redoStackRef.current = [];
+                  }}
+                  onTwoFingerTap={handleUndo}
+                  onThreeFingerTap={handleRedo}
+                  onFourFingerTap={
+                    focusGestureEnabled ? () => setFocusMode((f) => !f) : undefined
+                  }
+                  applePencilOnly={applePencilOnly}
+                  oneFingerScrollWithStylus={oneFingerScrollWithStylus}
+                  ruler={isCurrentActive ? ruler : null}
+                  rulerUnits={rulerUnits}
+                  onRulerChange={setRuler}
+                  onCloseRuler={() => setRuler(null)}
+                  zoomBoxRegion={zoomViewOpen && isCurrentActive ? zoomBoxRegion : null}
+                  onSelectZoomBoxPoint={(x, y) =>
+                    setZoomBoxRegion((prev) => ({
+                      ...prev,
+                      x: Math.max(0, Math.min(b.page.width - prev.w, x - prev.w / 2)),
+                      y: Math.max(0, Math.min(b.page.height - prev.h, y - prev.h / 2)),
+                    }))
+                  }
+                />
+              </div>
+            );
+          })}
+          <div className="flex justify-center pb-12">
             <Button
               variant="secondary"
               size="sm"
@@ -660,14 +982,44 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
         )}
       </div>
 
+      {/* Floating Zoom Controls Pill */}
+      {!hideChrome && !zoomViewOpen && selectedStrokes.ids.size === 0 && (
+        <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-30">
+          <ZoomControls
+            zoomScale={zoomScale}
+            onZoomIn={() => updateZoom(zoomScale + 0.25)}
+            onZoomOut={() => updateZoom(zoomScale - 0.25)}
+            onResetZoom={() => updateZoom(1)}
+            onFitWidth={fitToWidth}
+            zoomViewOpen={zoomViewOpen}
+            onToggleZoomView={() => setZoomViewOpen((p) => !p)}
+          />
+        </div>
+      )}
+
+      {/* S16 Magnified Zoom View Pane */}
+      {zoomViewOpen && activeBundle && !hideChrome && (
+        <ZoomViewPane
+          page={activeBundle.page}
+          strokes={activeBundle.strokes}
+          region={zoomBoxRegion}
+          onChangeRegion={setZoomBoxRegion}
+          activeTool={activeTool}
+          colorHex={colorHex}
+          strokeWidth={strokeWidth}
+          onCommitStroke={handleZoomViewCommit}
+          onClose={() => setZoomViewOpen(false)}
+        />
+      )}
+
       <InsertMediaModal
         open={insertOpen}
         onClose={() => setInsertOpen(false)}
         onInsertImage={async (dataUrl) => {
-          if (!firstPage) return;
+          if (!activePage) return;
           await saveMediaObject({
             id: uuid(),
-            pageId: firstPage.id,
+            pageId: activePage.id,
             type: "image",
             x: 80,
             y: 120,
@@ -684,10 +1036,10 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
           await loadAll();
         }}
         onInsertStickyNote={async () => {
-          if (!firstPage) return;
+          if (!activePage) return;
           await saveMediaObject({
             id: uuid(),
-            pageId: firstPage.id,
+            pageId: activePage.id,
             type: "sticky_note",
             x: 100,
             y: 140,
@@ -704,10 +1056,10 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
           await loadAll();
         }}
         onInsertSticker={async (emoji) => {
-          if (!firstPage) return;
+          if (!activePage) return;
           await saveMediaObject({
             id: uuid(),
-            pageId: firstPage.id,
+            pageId: activePage.id,
             type: "sticker",
             x: 160,
             y: 160,
@@ -716,6 +1068,26 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
             assetKey: null,
             dataUrl: null,
             metadata: { emoji },
+            audioRecordingId: null,
+            audioTimestampMs: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          });
+          await loadAll();
+        }}
+        onInsertWebClip={async (url, title) => {
+          if (!activePage) return;
+          await saveMediaObject({
+            id: uuid(),
+            pageId: activePage.id,
+            type: "web_clip",
+            x: 90,
+            y: 160,
+            width: 260,
+            height: 68,
+            assetKey: null,
+            dataUrl: null,
+            metadata: { url, title: title || url },
             audioRecordingId: null,
             audioTimestampMs: null,
             createdAt: new Date().toISOString(),
@@ -738,9 +1110,20 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
         open={pageMgrOpen}
         onClose={() => setPageMgrOpen(false)}
         pages={bundles.map((b) => b.page)}
-        activePageId={firstPage?.id ?? null}
+        activePageId={activePage?.id ?? null}
+        pdfOutlines={pdfOutlines}
         onJumpToPage={(pid) => {
+          setActivePageId(pid);
           document.getElementById(`page-${pid}`)?.scrollIntoView({ behavior: "smooth" });
+        }}
+        onJumpToPageNumber={(pageNum) => {
+          const target = bundles[pageNum - 1];
+          if (target) {
+            setActivePageId(target.page.id);
+            document
+              .getElementById(`page-${target.page.id}`)
+              ?.scrollIntoView({ behavior: "smooth" });
+          }
         }}
         onAddPage={async () => {
           await addPage(note.id);
@@ -778,19 +1161,29 @@ export default function NoteEditorClient({ noteId }: { noteId: string }) {
         }}
       />
 
-      {firstPage && (
+      {activePage && (
         <PaperTemplateModal
           open={paperOpen}
           onClose={() => setPaperOpen(false)}
-          currentPattern={firstPage.pattern as PaperPattern}
-          currentColor={firstPage.paperColorHex}
-          currentMargin={firstPage.marginMode as MarginMode}
-          onApply={async (pattern, color, margin) => {
-            await updatePage(firstPage.id, {
-              pattern,
-              paperColorHex: color,
-              marginMode: margin,
-            });
+          currentPattern={activePage.pattern as PaperPattern}
+          currentColor={activePage.paperColorHex}
+          currentMargin={activePage.marginMode as MarginMode}
+          onApply={async (pattern, color, margin, applyAll) => {
+            if (applyAll) {
+              for (const b of bundles) {
+                await updatePage(b.page.id, {
+                  pattern,
+                  paperColorHex: color,
+                  marginMode: margin,
+                });
+              }
+            } else {
+              await updatePage(activePage.id, {
+                pattern,
+                paperColorHex: color,
+                marginMode: margin,
+              });
+            }
             await loadAll();
           }}
         />

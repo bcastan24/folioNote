@@ -112,9 +112,9 @@ export default function SettingsPage() {
       </section>
 
       <section className="rounded-md border border-border bg-surface-elevated p-4 space-y-3">
-        <h2 className="text-sm font-semibold text-text">Gestures &amp; Input</h2>
+        <h2 className="text-sm font-semibold text-text">Gestures, Stylus &amp; Zoom</h2>
         <label className="flex items-center justify-between text-sm text-text cursor-pointer">
-          <span>Enable Focus Mode (minimal floating pill)</span>
+          <span>Enable Focus Mode (4-finger tap &amp; minimal pill)</span>
           <input
             type="checkbox"
             checked={settings.focusGestureEnabled}
@@ -122,13 +122,50 @@ export default function SettingsPage() {
           />
         </label>
         <label className="flex items-center justify-between text-sm text-text cursor-pointer">
-          <span>Finger drawing fallback when stylus disconnected</span>
+          <span>Finger drawing fallback (off = Pencil Only palm rejection)</span>
           <input
             type="checkbox"
             checked={settings.fingerDrawingEnabled}
             onChange={(e) => update({ fingerDrawingEnabled: e.target.checked })}
           />
         </label>
+        <label className="flex items-center justify-between text-sm text-text cursor-pointer">
+          <span>One-finger scrolling when Pencil Only is active</span>
+          <input
+            type="checkbox"
+            checked={settings.oneFingerScrollWithStylus}
+            onChange={(e) => update({ oneFingerScrollWithStylus: e.target.checked })}
+          />
+        </label>
+        <label className="flex items-center justify-between text-sm text-text cursor-pointer">
+          <span>Pinch-to-zoom on PDFs &amp; pages</span>
+          <input
+            type="checkbox"
+            checked={settings.pinchZoomEnabled}
+            onChange={(e) => update({ pinchZoomEnabled: e.target.checked })}
+          />
+        </label>
+        <label className="flex items-center justify-between text-sm text-text cursor-pointer">
+          <span>Auto-deselect eraser after stroke</span>
+          <input
+            type="checkbox"
+            checked={settings.autoDeselectEraser}
+            onChange={(e) => update({ autoDeselectEraser: e.target.checked })}
+          />
+        </label>
+        <div className="flex items-center justify-between text-sm text-text pt-1">
+          <span>Ruler units</span>
+          <select
+            value={settings.rulerUnits}
+            onChange={(e) =>
+              update({ rulerUnits: e.target.value as "metric" | "imperial" })
+            }
+            className="h-8 rounded-md border border-border-input bg-bg px-2 text-xs text-text"
+          >
+            <option value="metric">Metric (cm)</option>
+            <option value="imperial">Imperial (in)</option>
+          </select>
+        </div>
       </section>
 
       <section className="rounded-md border border-border bg-surface-elevated p-4 space-y-3">

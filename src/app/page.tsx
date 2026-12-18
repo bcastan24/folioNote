@@ -43,7 +43,7 @@ import {
 import { importPdfToNote } from "@/lib/data/pdfImport";
 import type { Folder, Note, SearchMatch } from "@/lib/data/types";
 
-type SmartView = "all" | "unfiled" | "trash";
+type SmartView = "all" | "favorites" | "unfiled" | "trash";
 
 const FOLDER_COLORS = [
   "#2b59e6",
@@ -141,6 +141,11 @@ export default function LibraryPage() {
     }
     let filtered = notes.filter((n) => {
       if (activeFolderId) return n.folderId === activeFolderId;
+      if (smartView === "favorites") {
+        const f = n.folderId ? folderMap.get(n.folderId) : null;
+        if (f?.isLocked && !unlockedFolders.has(f.id)) return false;
+        return n.isFavorite;
+      }
       if (smartView === "unfiled") return n.folderId === null;
       const f = n.folderId ? folderMap.get(n.folderId) : null;
       if (f?.isLocked && !unlockedFolders.has(f.id)) return false;
@@ -352,6 +357,7 @@ export default function LibraryPage() {
         <div className="space-y-1">
           {[
             { id: "all" as const, label: "All Notes", icon: FileText },
+            { id: "favorites" as const, label: "Favorites", icon: Star },
             { id: "unfiled" as const, label: "Unfiled", icon: FolderIcon },
             { id: "trash" as const, label: `Recently Deleted (${trashedNotes.length})`, icon: Trash2 },
           ].map(({ id, label, icon: Icon }) => {
@@ -426,6 +432,8 @@ export default function LibraryPage() {
     ? folderMap.get(activeFolderId)?.name ?? "Folder"
     : smartView === "trash"
     ? "Recently Deleted"
+    : smartView === "favorites"
+    ? "Favorites"
     : smartView === "unfiled"
     ? "Unfiled Notes"
     : "All Notes";

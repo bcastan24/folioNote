@@ -1,6 +1,6 @@
 -- Local-first schema for the Notability clone (FolioNote).
--- Designed for IndexedDB object stores (with equivalent SQLite/SQL DDL for
--- portability, Tauri/Capacitor wrapping, and strict relational constraints).
+-- Mirrored as IndexedDB object stores (`folionote_local_v1`, upgraded to DB_VERSION = 2)
+-- in `src/lib/data/db.ts`, with equivalent SQL DDL for portability and strict constraints.
 -- All timestamps are UTC ISO-8601 / timestamptz. No user/auth tables since
 -- the app is local-first for personal use.
 
@@ -38,11 +38,13 @@ create table notes (
   cover_id text not null default 'minimal-slate',
   default_template_id uuid references templates(id) on delete set null,
   is_favorite boolean not null default false,
+  last_zoom_scale real not null default 1.0 check (last_zoom_scale >= 0.5 and last_zoom_scale <= 4.0),
   deleted_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 create index idx_notes_folder_updated on notes (folder_id, updated_at desc) where deleted_at is null;
+create index idx_notes_favorite on notes (is_favorite, updated_at desc) where deleted_at is null;
 create index idx_notes_deleted_at on notes (deleted_at) where deleted_at is not null;
 
 create table audio_recordings (
@@ -62,6 +64,8 @@ create table pages (
   note_id uuid not null references notes(id) on delete cascade,
   page_index integer not null check (page_index >= 0),
   template_id uuid references templates(id) on delete set null,
+  pattern text not null default 'ruled' check (pattern in ('blank', 'ruled', 'grid', 'dot')),
+  paper_color_hex text not null default '#ffffff',
   pdf_asset_key text,
   pdf_page_number integer check (pdf_page_number is null or pdf_page_number > 0),
   width integer not null default 816 check (width > 0),
@@ -75,6 +79,15 @@ create table pages (
 );
 create index idx_pages_note_index on pages (note_id, page_index);
 
+create table pdf_outlines (
+  id uuid primary key default gen_random_uuid(),
+  note_id uuid not null references notes(id) on delete cascade,
+  pdf_asset_key text not null,
+  outline_json jsonb not null default '[]',
+  created_at timestamptz not null default now()
+);
+create index idx_pdf_outlines_note on pdf_outlines (note_id);
+
 create table strokes (
   id uuid primary key default gen_random_uuid(),
   page_id uuid not null references pages(id) on delete cascade,
@@ -82,7 +95,7 @@ create table strokes (
   color_hex text not null,
   width real not null check (width > 0),
   style text not null default 'solid' check (style in ('solid', 'dashed', 'dotted')),
-  -- Compact binary/float32 array [x, y, pressure, tiltX, tiltY, timestampOffsetMs, ...]
+  -- Compact binary/float32 array [x, y, pressure, tiltX, ...]
   points_blob bytea not null,
   bbox_min_x real not null,
   bbox_min_y real not null,
@@ -103,8 +116,11 @@ create table text_boxes (
   y real not null,
   width real not null check (width > 0),
   height real not null check (height > 0),
-  rich_text_json jsonb not null default '{"type":"doc","content":[]}',
   plain_text text not null default '',
+  font_size real not null default 16 check (font_size > 0),
+  color_hex text not null default '#14171c',
+  bold boolean not null default false,
+  italic boolean not null default false,
   audio_recording_id uuid references audio_recordings(id) on delete set null,
   audio_timestamp_ms integer check (audio_timestamp_ms is null or audio_timestamp_ms >= 0),
   created_at timestamptz not null default now(),
@@ -121,6 +137,7 @@ create table media_objects (
   width real not null check (width > 0),
   height real not null check (height > 0),
   asset_key text,
+  data_url text,
   metadata_json jsonb not null default '{}',
   audio_recording_id uuid references audio_recordings(id) on delete set null,
   audio_timestamp_ms integer check (audio_timestamp_ms is null or audio_timestamp_ms >= 0),
@@ -156,11 +173,16 @@ create index idx_ocr_index_note on ocr_index (note_id);
 
 create table app_settings (
   id text primary key default 'default',
-  default_template_id uuid references templates(id) on delete set null,
+  default_pattern text not null default 'ruled' check (default_pattern in ('blank', 'ruled', 'grid', 'dot')),
+  default_paper_color_hex text not null default '#ffffff',
   default_margin_mode text not null default 'standard' check (default_margin_mode in ('standard', 'narrow')),
   focus_gesture_enabled boolean not null default true,
   finger_drawing_enabled boolean not null default true,
+  pinch_zoom_enabled boolean not null default true,
+  one_finger_scroll_with_stylus boolean not null default true,
+  auto_deselect_eraser boolean not null default false,
+  ruler_units text not null default 'metric' check (ruler_units in ('metric', 'imperial')),
   ocr_language text not null default 'en',
-  backup_configs_json jsonb not null default '[]',
+  backup_provider text not null default 'none' check (backup_provider in ('none', 'local_archive')),
   updated_at timestamptz not null default now()
 );

@@ -11,17 +11,19 @@ import {
   listTapeMasks,
   listTextBoxes,
 } from "./db";
-import type { Note, Page, Stroke, TextBox } from "./types";
+import { renderPdfPageToCanvas } from "./pdfImport";
+import type { MediaObject, Note, Page, Stroke, TextBox } from "./types";
 import { smoothStrokeRibbon } from "@/lib/wasm/inkEngine";
 
 export type ExportFormat = "pdf" | "png" | "rtf" | "archive";
 
-function renderPageToOffscreenCanvas(
+async function renderPageToOffscreenCanvas(
   page: Page,
   strokes: Stroke[],
   textBoxes: TextBox[],
+  mediaObjects: MediaObject[],
   includePaper: boolean
-): HTMLCanvasElement {
+): Promise<HTMLCanvasElement> {
   const canvas = document.createElement("canvas");
   canvas.width = page.width;
   canvas.height = page.height;
@@ -30,7 +32,21 @@ function renderPageToOffscreenCanvas(
   ctx.fillStyle = includePaper ? page.paperColorHex : "#ffffff";
   ctx.fillRect(0, 0, page.width, page.height);
 
-  if (includePaper && page.pattern !== "blank") {
+  if (page.pdfAssetKey && page.pdfPageNumber) {
+    const pdfBlob = await getBlob(page.pdfAssetKey);
+    if (pdfBlob) {
+      const pdfCanvas = document.createElement("canvas");
+      await renderPdfPageToCanvas(
+        pdfBlob,
+        page.pdfPageNumber,
+        pdfCanvas,
+        page.width,
+        page.pdfAssetKey,
+        1.5
+      );
+      ctx.drawImage(pdfCanvas, 0, 0, page.width, page.height);
+    }
+  } else if (includePaper && page.pattern !== "blank") {
     ctx.strokeStyle = "#d9dde5";
     ctx.fillStyle = "#c9ced8";
     ctx.lineWidth = 1;
@@ -66,32 +82,95 @@ function renderPageToOffscreenCanvas(
     }
   }
 
+  // Media Objects
+  for (const m of mediaObjects) {
+    if ((m.type === "image" || m.type === "scan") && m.dataUrl) {
+      try {
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject();
+          img.src = m.dataUrl!;
+        });
+        ctx.drawImage(img, m.x, m.y, m.width, m.height);
+      } catch {
+        // skip broken media
+      }
+    } else if (m.type === "sticky_note") {
+      ctx.save();
+      ctx.fillStyle = "#fef3c7";
+      ctx.strokeStyle = "#f59e0b";
+      ctx.fillRect(m.x, m.y, m.width, m.height);
+      ctx.strokeRect(m.x, m.y, m.width, m.height);
+      ctx.fillStyle = "#131722";
+      ctx.font = "12px Inter, sans-serif";
+      ctx.fillText(m.metadata.text || "", m.x + 8, m.y + 20, m.width - 16);
+      ctx.restore();
+    } else if (m.type === "sticker") {
+      ctx.save();
+      ctx.font = "32px sans-serif";
+      ctx.fillText(m.metadata.emoji || "⭐", m.x, m.y + 32);
+      ctx.restore();
+    } else if (m.type === "math_svg") {
+      ctx.save();
+      ctx.fillStyle = "#edf2ff";
+      ctx.fillRect(m.x, m.y, m.width, m.height);
+      ctx.fillStyle = "#3b5bdb";
+      ctx.font = "14px monospace";
+      ctx.fillText(m.metadata.formula || "", m.x + 8, m.y + 24, m.width - 16);
+      ctx.restore();
+    } else if (m.type === "web_clip") {
+      ctx.save();
+      ctx.fillStyle = "#f3f5f9";
+      ctx.strokeStyle = "#dfe4ee";
+      ctx.fillRect(m.x, m.y, m.width, m.height);
+      ctx.strokeRect(m.x, m.y, m.width, m.height);
+      ctx.fillStyle = "#3b5bdb";
+      ctx.font = "bold 12px Inter, sans-serif";
+      ctx.fillText(m.metadata.title || m.metadata.url || "Web Clip", m.x + 8, m.y + 22, m.width - 16);
+      ctx.restore();
+    }
+  }
+
   for (const s of strokes) {
     if (s.points.length === 0) continue;
     ctx.save();
     ctx.globalAlpha = s.toolType === "highlighter" ? 0.35 : 1;
-    ctx.fillStyle = s.colorHex;
-    const ribbon = smoothStrokeRibbon(
-      s.points,
-      s.width,
-      s.toolType === "calligraphy" ? "calligraphy" : "round"
-    );
-    const pairCount = ribbon.length / 4;
-    if (pairCount >= 2) {
+    if (s.style === "dashed" || s.style === "dotted") {
+      ctx.strokeStyle = s.colorHex;
+      ctx.lineWidth = s.width;
+      ctx.lineCap = "round";
+      ctx.setLineDash(s.style === "dashed" ? [s.width * 3, s.width * 2] : [1, s.width * 2.2]);
       ctx.beginPath();
-      ctx.moveTo(ribbon[0], ribbon[1]);
-      for (let i = 1; i < pairCount; i++) {
-        ctx.lineTo(ribbon[i * 4], ribbon[i * 4 + 1]);
+      ctx.moveTo(s.points[0].x, s.points[0].y);
+      for (let i = 1; i < s.points.length; i++) {
+        ctx.lineTo(s.points[i].x, s.points[i].y);
       }
-      for (let i = pairCount - 1; i >= 0; i--) {
-        ctx.lineTo(ribbon[i * 4 + 2], ribbon[i * 4 + 3]);
-      }
-      ctx.closePath();
-      ctx.fill();
+      ctx.stroke();
     } else {
-      ctx.beginPath();
-      ctx.arc(s.points[0].x, s.points[0].y, s.width / 2, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillStyle = s.colorHex;
+      const ribbon = smoothStrokeRibbon(
+        s.points,
+        s.width,
+        s.toolType === "calligraphy" ? "calligraphy" : "round"
+      );
+      const pairCount = ribbon.length / 4;
+      if (pairCount >= 2) {
+        ctx.beginPath();
+        ctx.moveTo(ribbon[0], ribbon[1]);
+        for (let i = 1; i < pairCount; i++) {
+          ctx.lineTo(ribbon[i * 4], ribbon[i * 4 + 1]);
+        }
+        for (let i = pairCount - 1; i >= 0; i--) {
+          ctx.lineTo(ribbon[i * 4 + 2], ribbon[i * 4 + 3]);
+        }
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(s.points[0].x, s.points[0].y, s.width / 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
@@ -130,8 +209,18 @@ export async function exportNote(
       if (i > 0) {
         pdf.addPage([p.width, p.height], p.width > p.height ? "landscape" : "portrait");
       }
-      const [strokes, textBoxes] = await Promise.all([listStrokes(p.id), listTextBoxes(p.id)]);
-      const canvas = renderPageToOffscreenCanvas(p, strokes, textBoxes, options.includePaper);
+      const [strokes, textBoxes, mediaObjects] = await Promise.all([
+        listStrokes(p.id),
+        listTextBoxes(p.id),
+        listMediaObjects(p.id),
+      ]);
+      const canvas = await renderPageToOffscreenCanvas(
+        p,
+        strokes,
+        textBoxes,
+        mediaObjects,
+        options.includePaper
+      );
       const imgData = canvas.toDataURL("image/png");
       pdf.addImage(imgData, "PNG", 0, 0, p.width, p.height);
     }
@@ -141,8 +230,18 @@ export async function exportNote(
   if (format === "png") {
     if (pages.length === 1) {
       const p = pages[0];
-      const [strokes, textBoxes] = await Promise.all([listStrokes(p.id), listTextBoxes(p.id)]);
-      const canvas = renderPageToOffscreenCanvas(p, strokes, textBoxes, options.includePaper);
+      const [strokes, textBoxes, mediaObjects] = await Promise.all([
+        listStrokes(p.id),
+        listTextBoxes(p.id),
+        listMediaObjects(p.id),
+      ]);
+      const canvas = await renderPageToOffscreenCanvas(
+        p,
+        strokes,
+        textBoxes,
+        mediaObjects,
+        options.includePaper
+      );
       const blob = await new Promise<Blob>((resolve) =>
         canvas.toBlob((b) => resolve(b || new Blob()), "image/png")
       );
@@ -151,8 +250,18 @@ export async function exportNote(
     const zip = new JSZip();
     for (let i = 0; i < pages.length; i++) {
       const p = pages[i];
-      const [strokes, textBoxes] = await Promise.all([listStrokes(p.id), listTextBoxes(p.id)]);
-      const canvas = renderPageToOffscreenCanvas(p, strokes, textBoxes, options.includePaper);
+      const [strokes, textBoxes, mediaObjects] = await Promise.all([
+        listStrokes(p.id),
+        listTextBoxes(p.id),
+        listMediaObjects(p.id),
+      ]);
+      const canvas = await renderPageToOffscreenCanvas(
+        p,
+        strokes,
+        textBoxes,
+        mediaObjects,
+        options.includePaper
+      );
       const dataUrl = canvas.toDataURL("image/png").split(",")[1];
       zip.file(`page-${i + 1}.png`, dataUrl, { base64: true });
     }

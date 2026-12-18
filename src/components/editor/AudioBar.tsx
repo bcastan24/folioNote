@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Mic, Pause, Play, RotateCcw, RotateCw, Square } from "lucide-react";
-import { getBlob, saveAudioRecording, uuid } from "@/lib/data/db";
+import { getBlob, saveAudioRecording, updateAudioRecording, uuid } from "@/lib/data/db";
 import type { AudioRecording } from "@/lib/data/types";
 
 export interface AudioBarProps {
@@ -240,6 +240,21 @@ export function AudioBar({
 
       {activeRec && !isRecording && (
         <div className="flex flex-wrap items-center gap-2">
+          {recordings.length > 0 && (
+            <input
+              type="text"
+              aria-label="Recording title"
+              value={activeRec.title}
+              onChange={(e) => {
+                const val = e.target.value;
+                onRecordingsChange(
+                  recordings.map((r) => (r.id === activeRec.id ? { ...r, title: val } : r))
+                );
+              }}
+              onBlur={() => updateAudioRecording(activeRec.id, { title: activeRec.title })}
+              className="h-7 w-28 rounded-sm border border-border bg-bg px-1.5 text-xs text-text focus:outline-none focus:border-accent"
+            />
+          )}
           {recordings.length > 1 && (
             <select
               aria-label="Select recording"

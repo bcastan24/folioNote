@@ -1,5 +1,5 @@
 use std::alloc::{alloc as std_alloc, dealloc as std_dealloc, Layout};
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::{FRAC_PI_4, PI};
 
 /// Allocate a byte buffer in WASM linear memory for JS <-> Rust data exchange.
 #[no_mangle]
@@ -51,6 +51,18 @@ fn read_points(ptr: *const f32, count: usize) -> Vec<RawPoint> {
         });
     }
     pts
+}
+
+fn write_points(out_ptr: *mut f32, pts: &[RawPoint]) -> usize {
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, pts.len() * 4) };
+    for (i, p) in pts.iter().enumerate() {
+        let base = i * 4;
+        out[base] = p.x;
+        out[base + 1] = p.y;
+        out[base + 2] = p.pressure;
+        out[base + 3] = p.tilt_x;
+    }
+    pts.len()
 }
 
 /// Smooth a raw pointer stroke via Catmull-Rom subdivision and emit ribbon
@@ -127,7 +139,6 @@ pub extern "C" fn smooth_stroke(
         let ny = dx / len;
 
         let half_w = if tool_mode == 1 {
-            // Calligraphy nib fixed at ~45 deg + slight tilt influence
             let nib_angle = FRAC_PI_4 + (p.tilt_x * 0.01);
             let stroke_angle = dy.atan2(dx);
             let angle_factor = (stroke_angle - nib_angle).sin().abs();
@@ -144,6 +155,44 @@ pub extern "C" fn smooth_stroke(
     }
 
     out_count
+}
+
+/// Decimate dense 120–240Hz stylus streams by keeping points separated by at least `min_dist`
+/// while always preserving the start and end points.
+#[no_mangle]
+pub extern "C" fn decimate_stroke(
+    in_ptr: *const f32,
+    point_count: usize,
+    min_dist: f32,
+    out_ptr: *mut f32,
+    max_out: usize,
+) -> usize {
+    if in_ptr.is_null() || out_ptr.is_null() || point_count == 0 || max_out == 0 {
+        return 0;
+    }
+    let pts = read_points(in_ptr, point_count);
+    if pts.len() <= 2 {
+        let take = pts.len().min(max_out);
+        return write_points(out_ptr, &pts[..take]);
+    }
+    let d2 = min_dist * min_dist;
+    let mut kept = Vec::with_capacity(pts.len().min(max_out));
+    kept.push(pts[0]);
+    let mut last = pts[0];
+    for i in 1..(pts.len() - 1) {
+        if kept.len() + 1 >= max_out {
+            break;
+        }
+        let p = pts[i];
+        let dx = p.x - last.x;
+        let dy = p.y - last.y;
+        if dx * dx + dy * dy >= d2 {
+            kept.push(p);
+            last = p;
+        }
+    }
+    kept.push(pts[pts.len() - 1]);
+    write_points(out_ptr, &kept)
 }
 
 /// Compute `[min_x, min_y, max_x, max_y]` bounding box for a stroke.
@@ -213,8 +262,79 @@ pub extern "C" fn hit_test_point(
     0
 }
 
+/// Cleanly splits a stroke into sub-strokes outside the eraser circle `(px, py, radius)`.
+/// `out_ptr` receives packed points `[x, y, pressure, tilt_x]`, and `slice_meta_ptr`
+/// receives `[start_point_idx, point_len]` u32 pairs. Returns number of slices written.
+#[no_mangle]
+pub extern "C" fn split_stroke_at_eraser(
+    in_ptr: *const f32,
+    point_count: usize,
+    px: f32,
+    py: f32,
+    radius: f32,
+    out_ptr: *mut f32,
+    max_out_points: usize,
+    slice_meta_ptr: *mut u32,
+    max_slices: usize,
+) -> usize {
+    if in_ptr.is_null()
+        || out_ptr.is_null()
+        || slice_meta_ptr.is_null()
+        || point_count == 0
+        || max_out_points == 0
+        || max_slices == 0
+    {
+        return 0;
+    }
+
+    let pts = read_points(in_ptr, point_count);
+    let r2 = radius * radius;
+    let mut slices: Vec<Vec<RawPoint>> = Vec::new();
+    let mut current: Vec<RawPoint> = Vec::new();
+
+    for p in pts {
+        let dx = p.x - px;
+        let dy = p.y - py;
+        if dx * dx + dy * dy > r2 {
+            current.push(p);
+        } else if !current.is_empty() {
+            if current.len() >= 2 {
+                slices.push(current);
+            }
+            current = Vec::new();
+        }
+    }
+    if current.len() >= 2 {
+        slices.push(current);
+    }
+
+    let mut written_points = 0usize;
+    let mut written_slices = 0usize;
+    let out_buf = unsafe { std::slice::from_raw_parts_mut(out_ptr, max_out_points * 4) };
+    let meta_buf = unsafe { std::slice::from_raw_parts_mut(slice_meta_ptr, max_slices * 2) };
+
+    for slice in slices {
+        if written_slices >= max_slices || written_points + slice.len() > max_out_points {
+            break;
+        }
+        let start = written_points;
+        for p in &slice {
+            let b = written_points * 4;
+            out_buf[b] = p.x;
+            out_buf[b + 1] = p.y;
+            out_buf[b + 2] = p.pressure;
+            out_buf[b + 3] = p.tilt_x;
+            written_points += 1;
+        }
+        meta_buf[written_slices * 2] = start as u32;
+        meta_buf[written_slices * 2 + 1] = slice.len() as u32;
+        written_slices += 1;
+    }
+
+    written_slices
+}
+
 /// Ray-casting point-in-polygon check for lasso selection.
-/// `poly_ptr` holds `[x0, y0, x1, y1, ...]` (`poly_count` vertices).
 #[no_mangle]
 pub extern "C" fn point_in_polygon(
     poly_ptr: *const f32,
@@ -243,6 +363,152 @@ pub extern "C" fn point_in_polygon(
     if inside { 1 } else { 0 }
 }
 
+/// Recognizes basic geometric shapes from a freehand stroke and writes snapped points.
+/// Returns `out_count` (0 if not snapped to a clean line/rectangle/ellipse).
+/// `shape_kind_ptr` receives: 1 = line, 2 = rectangle, 3 = ellipse.
+#[no_mangle]
+pub extern "C" fn detect_and_snap_shape(
+    in_ptr: *const f32,
+    point_count: usize,
+    out_ptr: *mut f32,
+    max_out: usize,
+    shape_kind_ptr: *mut u32,
+) -> usize {
+    if in_ptr.is_null() || out_ptr.is_null() || shape_kind_ptr.is_null() || point_count < 4 {
+        return 0;
+    }
+    let pts = read_points(in_ptr, point_count);
+    let mut path_len = 0.0_f32;
+    let mut min_x = pts[0].x;
+    let mut min_y = pts[0].y;
+    let mut max_x = pts[0].x;
+    let mut max_y = pts[0].y;
+    for i in 1..pts.len() {
+        let dx = pts[i].x - pts[i - 1].x;
+        let dy = pts[i].y - pts[i - 1].y;
+        path_len += (dx * dx + dy * dy).sqrt();
+        if pts[i].x < min_x { min_x = pts[i].x; }
+        if pts[i].y < min_y { min_y = pts[i].y; }
+        if pts[i].x > max_x { max_x = pts[i].x; }
+        if pts[i].y > max_y { max_y = pts[i].y; }
+    }
+    if path_len < 20.0 {
+        return 0;
+    }
+
+    let first = pts[0];
+    let last = pts[pts.len() - 1];
+    let chord = ((last.x - first.x).powi(2) + (last.y - first.y).powi(2)).sqrt();
+    let avg_p = pts.iter().map(|p| p.pressure).sum::<f32>() / pts.len() as f32;
+
+    // 1. Straight line check
+    if chord > 18.0 && path_len / chord < 1.12 {
+        let snapped = [
+            RawPoint { x: first.x, y: first.y, pressure: avg_p, tilt_x: 0.0 },
+            RawPoint { x: last.x, y: last.y, pressure: avg_p, tilt_x: 0.0 },
+        ];
+        if max_out >= 2 {
+            unsafe { *shape_kind_ptr = 1; }
+            return write_points(out_ptr, &snapped);
+        }
+    }
+
+    // Closed shape checks (start and end within 30% of bounding box diagonal)
+    let w = (max_x - min_x).max(1.0);
+    let h = (max_y - min_y).max(1.0);
+    let diag = (w * w + h * h).sqrt();
+    if chord <= diag * 0.35 && w > 18.0 && h > 18.0 {
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        let rx = w * 0.5;
+        let ry = h * 0.5;
+
+        // Measure normalized ellipse residual vs rectangle residual
+        let mut ellipse_err = 0.0_f32;
+        let mut rect_err = 0.0_f32;
+        for p in &pts {
+            let nx = (p.x - cx) / rx;
+            let ny = (p.y - cy) / ry;
+            let er = ((nx * nx + ny * ny).sqrt() - 1.0).abs();
+            ellipse_err += er;
+
+            let dx_edge = (p.x - min_x).abs().min((p.x - max_x).abs()) / rx;
+            let dy_edge = (p.y - min_y).abs().min((p.y - max_y).abs()) / ry;
+            rect_err += dx_edge.min(dy_edge);
+        }
+        ellipse_err /= pts.len() as f32;
+        rect_err /= pts.len() as f32;
+
+        if ellipse_err < rect_err && ellipse_err < 0.25 && max_out >= 33 {
+            let mut circle = Vec::with_capacity(33);
+            for i in 0..=32 {
+                let theta = (i as f32 / 32.0) * 2.0 * PI;
+                circle.push(RawPoint {
+                    x: cx + rx * theta.cos(),
+                    y: cy + ry * theta.sin(),
+                    pressure: avg_p,
+                    tilt_x: 0.0,
+                });
+            }
+            unsafe { *shape_kind_ptr = 3; }
+            return write_points(out_ptr, &circle);
+        }
+
+        if rect_err < 0.25 && max_out >= 5 {
+            let rect = [
+                RawPoint { x: min_x, y: min_y, pressure: avg_p, tilt_x: 0.0 },
+                RawPoint { x: max_x, y: min_y, pressure: avg_p, tilt_x: 0.0 },
+                RawPoint { x: max_x, y: max_y, pressure: avg_p, tilt_x: 0.0 },
+                RawPoint { x: min_x, y: max_y, pressure: avg_p, tilt_x: 0.0 },
+                RawPoint { x: min_x, y: min_y, pressure: avg_p, tilt_x: 0.0 },
+            ];
+            unsafe { *shape_kind_ptr = 2; }
+            return write_points(out_ptr, &rect);
+        }
+    }
+
+    0
+}
+
+/// Snap `(px, py)` onto the ruler's top edge passing near `(rx, ry)` rotated by `angle_deg`.
+/// Returns 1 if within `max_dist`, writing `[sx, sy]` to `out_xy`.
+#[no_mangle]
+pub extern "C" fn snap_to_ruler(
+    px: f32,
+    py: f32,
+    rx: f32,
+    ry: f32,
+    angle_deg: f32,
+    max_dist: f32,
+    out_xy: *mut f32,
+) -> u32 {
+    if out_xy.is_null() {
+        return 0;
+    }
+    let rad = angle_deg * (PI / 180.0);
+    let ux = rad.cos();
+    let uy = rad.sin();
+    // Normal pointing toward top edge of 48px tall ruler (-24px)
+    let edge_x = rx + uy * 24.0;
+    let edge_y = ry - ux * 24.0;
+
+    let vx = px - edge_x;
+    let vy = py - edge_y;
+    let along = vx * ux + vy * uy;
+    let proj_x = edge_x + along * ux;
+    let proj_y = edge_y + along * uy;
+    let dist = ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt();
+
+    if dist <= max_dist && along.abs() <= 230.0 {
+        let out = unsafe { std::slice::from_raw_parts_mut(out_xy, 2) };
+        out[0] = proj_x;
+        out[1] = proj_y;
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +532,55 @@ mod tests {
         let square: Vec<f32> = vec![0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0];
         assert_eq!(point_in_polygon(square.as_ptr(), 4, 5.0, 5.0), 1);
         assert_eq!(point_in_polygon(square.as_ptr(), 4, 15.0, 5.0), 0);
+    }
+
+    #[test]
+    fn test_split_stroke_at_eraser() {
+        let pts: Vec<f32> = vec![
+            0.0, 0.0, 0.5, 0.0,
+            10.0, 0.0, 0.5, 0.0,
+            20.0, 0.0, 0.5, 0.0,
+            30.0, 0.0, 0.5, 0.0,
+            40.0, 0.0, 0.5, 0.0,
+        ];
+        let mut out = vec![0.0_f32; 32 * 4];
+        let mut meta = vec![0_u32; 16];
+        let slices = split_stroke_at_eraser(
+            pts.as_ptr(),
+            5,
+            20.0,
+            0.0,
+            5.0,
+            out.as_mut_ptr(),
+            32,
+            meta.as_mut_ptr(),
+            8,
+        );
+        assert_eq!(slices, 2);
+        assert_eq!(meta[0], 0);
+        assert_eq!(meta[1], 2);
+        assert_eq!(meta[2], 2);
+        assert_eq!(meta[3], 2);
+    }
+
+    #[test]
+    fn test_detect_line_and_ruler_snap() {
+        let line: Vec<f32> = vec![
+            0.0, 0.0, 0.5, 0.0,
+            25.0, 0.5, 0.5, 0.0,
+            50.0, 0.0, 0.5, 0.0,
+            75.0, -0.5, 0.5, 0.0,
+            100.0, 0.0, 0.5, 0.0,
+        ];
+        let mut out = vec![0.0_f32; 64 * 4];
+        let mut kind = 0_u32;
+        let count = detect_and_snap_shape(line.as_ptr(), 5, out.as_mut_ptr(), 64, &mut kind);
+        assert_eq!(kind, 1);
+        assert_eq!(count, 2);
+
+        let mut xy = [0.0_f32; 2];
+        let snapped = snap_to_ruler(100.0, 78.0, 100.0, 100.0, 0.0, 12.0, xy.as_mut_ptr());
+        assert_eq!(snapped, 1);
+        assert!((xy[1] - 76.0).abs() < 0.01);
     }
 }
